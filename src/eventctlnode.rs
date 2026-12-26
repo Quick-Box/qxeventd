@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::{EventConfig, eventconfignode};
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, LivePunch, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, cardcheck, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordWithToken, EventRecordChange, SharedAppState, State};
 
@@ -90,13 +90,13 @@ impl EventCtlNode {
     ///
     /// The methods for `Anyone` need the Read access level, the others need Write, which the broker
     /// grants to all authorized users. `createEvent` and `createEventOrisImport` need Write too, there is no event to have a role in yet.
-    /// `pushReadCard` needs Read only, it is authorized by the API token.
+    /// `pushReadCard` and `pushLivePunch` need Read only, they are authorized by the API token.
     fn required_role(&self, method: &str) -> Option<EventRole> {
         use EventRole::*;
         Some(match self {
             Self::Root => match method {
                 METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_TOKEN | METH_CREATE_EVENT | METH_CREATE_EVENT_ORIS_IMPORT => Anyone,
-                METH_PUSH_READ_CARD => TokenHolder,
+                METH_PUSH_READ_CARD | METH_PUSH_LIVE_PUNCH => TokenHolder,
                 METH_UPDATE_EVENT_RECORD | METH_DELETE_EVENT => Owner,
                 _ => return None,
             },
@@ -138,10 +138,10 @@ impl EventCtlNode {
     }
 
     /// The event the request is about. The root node methods have it in the `event_id` param,
-    /// except `pushReadCard`, which is about the event of the API token.
+    /// except `pushReadCard` and `pushLivePunch`, which are about the event of the API token.
     async fn request_event_id(&self, rq: &RpcMessage, app_state: &SharedAppState, method: &str) -> Result<EventId, RpcError> {
         match self {
-            Self::Root if method == METH_PUSH_READ_CARD => api_token_event_id(rq, app_state).await,
+            Self::Root if method == METH_PUSH_READ_CARD || method == METH_PUSH_LIVE_PUNCH => api_token_event_id(rq, app_state).await,
             Self::Root => rq.param()
                 .and_then(|param| param.get("event_id"))
                 .and_then(|event_id| i64::try_from(event_id).ok())
@@ -219,6 +219,7 @@ const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
 const METH_DELETE_EVENT: &str = "deleteEvent";
 const METH_LIST_EVENTS: &str = "listEvents";
 const METH_PUSH_READ_CARD: &str = "pushReadCard";
+const METH_PUSH_LIVE_PUNCH: &str = "pushLivePunch";
 const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
@@ -260,6 +261,12 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         // opens the event, in Master DB mode the card is written to the event DB cards table and the cards ID is returned,
         // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
         METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, PushReadCardParams::RPC_TYPE_STR, "i", &[], "",
+    ),
+    MetaMethod::new_static(
+        // like pushReadCard, but for a punch of a station in autosend mode, e.g. a radio control,
+        // in Master DB mode it is written to the event DB punches table and the punches ID is returned,
+        // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
+        METH_PUSH_LIVE_PUNCH, Flags::UserIDRequired, AccessLevel::Read, PushLivePunchParams::RPC_TYPE_STR, "i", &[], "",
     ),
 ];
 
@@ -687,6 +694,20 @@ pub(crate) async fn request_handler(
                                 push_read_card(&app_state, event_id, params, user_id, &client_cmd_tx).await
                             })
                         },
+                        METH_PUSH_LIVE_PUNCH => {
+                            let params = match PushLivePunchParams::try_from_rpcvalue(rq.param().unwrap_or_default())
+                                .and_then(|params| params.punch.validate().map(|_| params)) {
+                                Ok(params) => params,
+                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
+                            };
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
+                                let event_id = api_token_event_id(&rq, &app_state).await?;
+                                open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
+                                    .map_err(anyhow_to_rpc_error)?;
+                                let user_id = sanitize_user_id(&rq).map(str::to_string);
+                                push_live_punch(&app_state, event_id, params, user_id, &client_cmd_tx).await
+                            })
+                        },
                         METH_LIST_EVENTS => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                             let events = app_state.list_events().await
                                 .map_err(anyhow_to_rpc_error)?;
@@ -1089,6 +1110,51 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: P
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, RpcTypeStr)]
+struct PushLivePunchParams {
+    punch: LivePunch,
+    /// Who sent the punch, e.g. name of the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
+}
+
+/// Inserts the live punch to the master event DB `punches` table in Master DB mode, nothing else, see [`cardcheck::live_punch_record`].
+/// Returns the `punches` ID. The punch is queued in the qxChangesFeed in Replica DB mode, like in [`push_read_card`],
+/// the feed record ID is returned then.
+async fn push_live_punch(app_state: &SharedAppState, event_id: EventId, params: PushLivePunchParams, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+    let PushLivePunchParams { punch, sender } = params;
+    match app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)? {
+        EventDbMode::Master => {
+            let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+            let (_, current_stage) = EventConfig::load_stages(&qxsql).await.map_err(anyhow_to_rpc_error)?;
+            let id = write_live_punch(&qxsql, punch, current_stage).await.map_err(anyhow_to_rpc_error)?;
+            shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
+        }
+        EventDbMode::Replica => {
+            let update = QxChangeUpdate {
+                id: 0,
+                created: chrono::Utc::now().fixed_offset(),
+                user_id,
+                stage_id: None,
+                change_id: None,
+                sender,
+                data: QxChangeData::LivePunch(punch),
+            };
+            let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
+            let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+            let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+            emit_feed_last_id_chng(client_cmd_tx, event_id, id);
+            Ok(RpcValue::from(id))
+        }
+        db_mode => Err(str_to_rpc_error(&format!("Live punches cannot be pushed in {db_mode:?} DB mode"))),
+    }
+}
+
+/// Inserts the live punch of `stage` to the master event DB `punches` table, see [`cardcheck::live_punch_record`]. Returns the `punches` ID.
+async fn write_live_punch(qxsql: &LocalEventSqlApi, punch: LivePunch, stage: usize) -> anyhow::Result<qxsql::RecId> {
+    qxsql.create_record_with_recchng("punches", &cardcheck::live_punch_record(&punch, i64::try_from(stage)?), None).await
+}
+
 /// Writes the card readout of `stage` to the master event DB, assigns it to a run and updates the run,
 /// see [`cardcheck::write_read_card`]. Returns the `cards` ID.
 async fn write_read_card(qxsql: &LocalEventSqlApi, card: ReadCard, stage: usize) -> anyhow::Result<qxsql::RecId> {
@@ -1215,6 +1281,13 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
                         .stage_at(update.created);
                     write_read_card(&qxsql, card, stage).await
                         .map_err(|err| anyhow::anyhow!("Failed to write queued read card {update_id} of event {event_id}: {err}, {lost}"))?;
+                }
+                QxChangeData::LivePunch(punch) => {
+                    let stage = EventConfig::load(&qxsql).await
+                        .map_err(|err| anyhow::anyhow!("Failed to load config of event {event_id}: {err}, {lost}"))?
+                        .stage_at(update.created);
+                    write_live_punch(&qxsql, punch, stage).await
+                        .map_err(|err| anyhow::anyhow!("Failed to write queued live punch {update_id} of event {event_id}: {err}, {lost}"))?;
                 }
             }
             applied += 1;
@@ -1374,7 +1447,7 @@ mod tests {
                 assert!(role == EventRole::Anyone || mm.flags.contains(Flags::UserIDRequired), "{path}:{} is not UserIDRequired", mm.name);
                 let access = match mm.name.as_ref() {
                     METH_CREATE_EVENT | METH_CREATE_EVENT_ORIS_IMPORT => AccessLevel::Write,
-                    METH_PUSH_READ_CARD => AccessLevel::Read,
+                    METH_PUSH_READ_CARD | METH_PUSH_LIVE_PUNCH => AccessLevel::Read,
                     _ if role == EventRole::Anyone => AccessLevel::Read,
                     _ => AccessLevel::Write,
                 };
@@ -1390,6 +1463,11 @@ mod tests {
             PushReadCardParams::RPC_TYPE_STR,
             "{{i:cardNumber,i|n:checkTime,i|n:startTime,i|n:finishTime,[{i:code,i:time}]:punches}:card,s|n:sender}",
         );
+    }
+
+    #[test]
+    fn push_live_punch_params_rpc_type() {
+        assert_eq!(PushLivePunchParams::RPC_TYPE_STR, "{{i:cardNumber,i:code,i:time}:punch,s|n:sender}");
     }
 
     #[test]

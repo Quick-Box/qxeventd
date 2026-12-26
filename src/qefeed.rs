@@ -9,6 +9,8 @@
 //!   at the moment a late entry is made, the late entry update is queued instead.
 //! - `ReadCard`: card readouts pushed by `eventctl:pushReadCard` (e.g. by a mobile SI reader)
 //!   in Replica DB mode.
+//! - `LivePunch`: punches of stations in autosend mode pushed by `eventctl:pushLivePunch`
+//!   (e.g. by a mobile SI reader connected to a radio control) in Replica DB mode.
 //!
 //! Changes left in the feed when the event is switched to Master DB mode are applied to the local
 //! master DB by qxeventd itself, see [`crate::eventctlnode::replay_queued_changes`].
@@ -124,8 +126,29 @@ impl ReadCard {
     }
 }
 
+/// Live punch of a station in autosend mode, mirrors the Kotlin `SiLivePunch` of the card readers.
+/// The time is in milliseconds since midnight like [`SiPunch::time`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
+pub struct LivePunch {
+    #[serde(rename = "cardNumber")]
+    pub card_number: i64,
+    pub code: i64,
+    pub time: SiMillis,
+}
+
+impl LivePunch {
+    /// Checks that the time is not past the end of the day.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.time.0 < 0 || self.time >= SiMillis::max_day_time() {
+            bail!("Card {} punch time {} is not in range 0..{} msec", self.card_number, self.time.0, MAX_DAY_TIME_MS);
+        }
+        Ok(())
+    }
+}
+
 pub const DATA_TYPE_LATE_ENTRY: &str = "LateEntry";
 pub const DATA_TYPE_READ_CARD: &str = "ReadCard";
+pub const DATA_TYPE_LIVE_PUNCH: &str = "LivePunch";
 
 /// Typed `data_type` and `data` of a feed record, it is serialized as the bare `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,10 +157,11 @@ pub(crate) enum QxChangeData {
     /// Late entry update, `None` drops the late entry `change_id`.
     LateEntry(Option<LateEntry>),
     ReadCard(ReadCard),
+    LivePunch(LivePunch),
 }
 
 impl RpcTypeStr for QxChangeData {
-    const RPC_TYPE_STR: &'static str = const_format::concatcp!(LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n");
+    const RPC_TYPE_STR: &'static str = const_format::concatcp!(LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", LivePunch::RPC_TYPE_STR, "|n");
 }
 
 impl QxChangeData {
@@ -145,6 +169,7 @@ impl QxChangeData {
         match self {
             Self::LateEntry(_) => DATA_TYPE_LATE_ENTRY,
             Self::ReadCard(_) => DATA_TYPE_READ_CARD,
+            Self::LivePunch(_) => DATA_TYPE_LIVE_PUNCH,
         }
     }
 
@@ -153,6 +178,7 @@ impl QxChangeData {
         Ok(match self {
             Self::LateEntry(late_entry) => late_entry.as_ref().map(serde_json::to_string).transpose()?,
             Self::ReadCard(card) => Some(serde_json::to_string(card)?),
+            Self::LivePunch(punch) => Some(serde_json::to_string(punch)?),
         })
     }
 
@@ -160,6 +186,7 @@ impl QxChangeData {
         Ok(match (data_type, data) {
             (DATA_TYPE_LATE_ENTRY, data) => Self::LateEntry(data.map(serde_json::from_str).transpose()?),
             (DATA_TYPE_READ_CARD, Some(data)) => Self::ReadCard(serde_json::from_str(data)?),
+            (DATA_TYPE_LIVE_PUNCH, Some(data)) => Self::LivePunch(serde_json::from_str(data)?),
             (data_type, data) => bail!("Unsupported data type {data_type:?} with data {data:?}"),
         })
     }
@@ -171,12 +198,12 @@ pub(crate) struct QxChangeUpdate {
     /// Record ID, it is ignored on append.
     pub id: i64,
     pub created: DateTime<FixedOffset>,
-    /// Author of a late entry update, pusher of a read card if known.
+    /// Author of a late entry update, pusher of a read card or live punch if known.
     pub user_id: Option<String>,
     pub stage_id: Option<i64>,
     /// `qxchanges` ID of the late entry being changed, `None` for a new one.
     pub change_id: Option<i64>,
-    /// Who sent a read card, e.g. name of the reader, `None` if not known.
+    /// Who sent a read card or live punch, e.g. name of the reader, `None` if not known.
     pub sender: Option<String>,
     pub data: QxChangeData,
 }
@@ -481,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn live_punch_is_appended_and_read() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_qefeed_db(&dir.path().join("qefeed.sqlite").to_string_lossy()).await.unwrap();
+            let punch = LivePunch { card_number: 8001234, code: 31, time: SiMillis(36_100_250) };
+            let update = QxChangeUpdate { sender: Some("radio".into()), data: QxChangeData::LivePunch(punch), ..read_card_update(0) };
+            assert_eq!(append(&db, &update).await.unwrap(), 1);
+            assert_eq!(read(&db, 0, 10).await.unwrap(), [QxChangeUpdate { id: 1, ..update }]);
+            let data_type = db.conn(|conn| conn.query_row("SELECT data_type, data FROM qxchanges", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))).await.unwrap();
+            assert_eq!(data_type, ("LivePunch".to_string(), r#"{"cardNumber":8001234,"code":31,"time":36100250}"#.to_string()));
+        });
+    }
+
+    #[test]
+    fn live_punch_time_is_validated() {
+        let punch = |time| LivePunch { card_number: 1, code: 31, time: SiMillis(time) };
+        assert!(punch(0).validate().is_ok());
+        assert!(punch(MAX_DAY_TIME_MS - 1).validate().is_ok());
+        assert!(punch(MAX_DAY_TIME_MS).validate().is_err());
+        assert!(punch(-1).validate().is_err());
+    }
+
+    #[test]
     fn late_entries_are_migrated_to_qxchanges() {
         smol::block_on(async {
             let dir = tempfile::tempdir().unwrap();
@@ -536,8 +586,9 @@ mod tests {
         assert_eq!((card.check_time, card.start_time, card.finish_time), (None, Some(SiMillis(5)), None));
         assert_eq!(
             QxChangeFeedRecord::RPC_TYPE_STR,
-            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s|n:sender,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n:data}"),
+            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s|n:sender,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", LivePunch::RPC_TYPE_STR, "|n:data}"),
         );
+        assert_eq!(LivePunch::RPC_TYPE_STR, "{i:cardNumber,i:code,i:time}");
         let record = QxChangeFeedRecord::from(QxChangeUpdate { id: 1, ..read_card_update(1) }).to_rpcvalue();
         assert_eq!(record.as_map()["data_type"].as_str(), DATA_TYPE_READ_CARD);
         assert_eq!(record.as_map()["data"], read_card(1).to_rpcvalue());

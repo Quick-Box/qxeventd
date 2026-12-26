@@ -1970,6 +1970,7 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
         // a read card is queued among the late entries
         let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(client.call(push_read_card_request(&api_token, &read_card_cpon(8001234), "reader")).await.unwrap(), RpcValue::from(3));
+        assert_eq!(client.call(push_live_punch_request(&api_token, &live_punch_cpon(8001234), "reader")).await.unwrap(), RpcValue::from(4));
         update_late_entry(&mut client, event_id, &new_entry(2, 7), "eve@example.com").await.unwrap();
         // queued updates were authorized, they are applied as they are
         client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", &drop_entry(2, existing_id), "admin", AccessLevel::Service)).await.unwrap();
@@ -1985,17 +1986,21 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
         // the read card is written to the stage being run when it was pushed
         let cards = query_rows(&mut client, event_id, "SELECT siId, stageId FROM cards").await;
         assert_eq!(cards.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[8001234,1]"]);
+        // so is the live punch
+        let punches = query_rows(&mut client, event_id, "SELECT siId, code, stageId FROM punches").await;
+        assert_eq!(punches.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[8001234,31,1]"]);
 
         // all the changes are consumed
         let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
-        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await.unwrap(), RpcValue::from(5));
+        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await.unwrap(), RpcValue::from(6));
 
         // switching the mode again does not apply anything twice
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
         assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM cards").await[0].as_list()[0], RpcValue::from(1));
+        assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM punches").await[0].as_list()[0], RpcValue::from(1));
     });
 }
 
@@ -2455,6 +2460,88 @@ fn push_read_card_in_master_mode_sets_run_result() {
     });
 }
 
+/// Punch of control 31 at 10:01:40.250
+fn live_punch_cpon(card_number: i64) -> String {
+    format!(r#"{{"cardNumber":{card_number},"code":31,"time":36100250}}"#)
+}
+
+fn push_live_punch_request(api_token: &str, punch: &str, user: &str) -> RpcMessage {
+    with_api_token(request("eventctl", "pushLivePunch", &format!(r#"{{"punch":{punch}}}"#), user, AccessLevel::Read), api_token)
+}
+
+fn push_live_punch_with_sender_request(api_token: &str, punch: &str, sender: &str, user: &str) -> RpcMessage {
+    with_api_token(request("eventctl", "pushLivePunch", &format!(r#"{{"punch":{punch},"sender":"{sender}"}}"#), user, AccessLevel::Read), api_token)
+}
+
+#[test]
+fn push_live_punch_in_replica_mode_is_queued_in_qxchanges_feed() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let res = client.call(request("eventctl", "dir", "", "fanda", AccessLevel::Browse)).await.unwrap();
+        assert!(res.to_cpon().contains(r#""pushLivePunch""#), "{}", res.to_cpon());
+
+        // the event is opened by the push
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
+        client.signals.clear();
+        assert_eq!(client.call(push_live_punch_request(&api_token, &live_punch_cpon(8001234), "reader")).await.expect("push live punch"), RpcValue::from(1));
+        assert!(client.signals.iter().any(|sig| sig.method() == Some("lastIdChng")), "{:?}", client.signals);
+        assert_eq!(client.call(push_live_punch_with_sender_request(&api_token, &live_punch_cpon(8005678), "radio", "reader")).await.unwrap(), RpcValue::from(2));
+
+        // invalid or missing token, banned user or invalid param is refused
+        let punch = live_punch_cpon(1);
+        assert_error_contains(client.call(push_live_punch_request("invalid", &punch, "reader")).await, "API token not found");
+        assert_error_contains(client.call(request("eventctl", "pushLivePunch", &format!(r#"{{"punch":{punch}}}"#), "reader", AccessLevel::Read)).await, "qx_api_token");
+        assert_permission_denied(client.call(push_live_punch_request(&api_token, &punch, "bob")).await);
+        for param in ["", r#"{"sender":"radio"}"#] {
+            client.call(with_api_token(request("eventctl", "pushLivePunch", param, "reader", AccessLevel::Read), &api_token)).await.expect_err("missing punch");
+        }
+        client.call(push_live_punch_request(&api_token, r#"{"cardNumber":1,"code":31}"#, "reader")).await.expect_err("punch without time");
+        assert_error_contains(client.call(push_live_punch_request(&api_token, r#"{"cardNumber":1,"code":31,"time":86400000}"#, "reader")).await, "punch time");
+
+        // QuickEvent reads the feed
+        let records = client.call(with_api_token(qxchanges_feed_request(event_id, "read", "[0,10]", "qe", AccessLevel::Write), &api_token)).await.unwrap();
+        let records = records.as_list();
+        assert_eq!(records.len(), 2);
+        let record = records[0].as_map();
+        assert_eq!(record["user_id"].as_str(), "reader");
+        assert_eq!(record["data_type"].as_str(), "LivePunch");
+        assert_eq!(record["data"], RpcValue::from_cpon(live_punch_cpon(8001234)).unwrap());
+        assert!(record["sender"].is_null());
+        assert_eq!(records[1].as_map()["sender"].as_str(), "radio");
+        assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM punches").await[0].as_list()[0], RpcValue::from(0));
+    });
+}
+
+#[test]
+fn push_live_punch_in_master_mode_is_written_to_event_db() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
+        client.signals.clear();
+
+        // the punch is just inserted to the current stage, it is not assigned to run 10 of card 777
+        let punch_id = client.call(push_live_punch_with_sender_request(&api_token, &live_punch_cpon(777), "radio", "reader")).await.expect("push live punch").as_int();
+        let rows = query_rows(&mut client, event_id, &format!("SELECT code, siId, time, msec, stageId, runId, timeMs, runTimeMs FROM punches WHERE id = {punch_id}")).await;
+        assert_eq!(rows.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[31,777,36100,250,2,null,null,null]"]);
+        let recchngs = take_recchng_signals(&mut client, event_id);
+        let recchngs = recchngs.iter().map(|r| r.as_map()).map(|r| (r["table"].as_str(), r["id"].as_int(), r["op"].as_str())).collect::<Vec<_>>();
+        assert_eq!(recchngs, [("punches", punch_id, "Insert")]);
+        assert!(!client.signals.iter().any(|sig| sig.method() == Some("lastIdChng")), "{:?}", client.signals);
+        // the run is not changed
+        assert_eq!(read_run(&mut client, event_id, 10).await, r#"["Novak","ABC1234",777,60000,null,null,0,0]"#);
+
+        // nothing is queued
+        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await.unwrap(), RpcValue::from(0));
+
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
+        assert_error_contains(client.call(push_live_punch_request(&api_token, &live_punch_cpon(777), "reader")).await, "ReadOnly DB mode");
+    });
+}
+
 #[test]
 fn list_methods_returns_minimal_roles() {
     smol::block_on(async {
@@ -2502,7 +2589,7 @@ fn list_methods_returns_minimal_roles() {
             }
         }
 
-        // createEvent, createEventOrisImport and the methods which are not for Anyone, except pushReadCard, need the Write access level
+        // createEvent, createEventOrisImport and the methods which are not for Anyone, except pushReadCard and pushLivePunch, need the Write access level
         for (access, callable) in [(AccessLevel::Read, false), (AccessLevel::Write, true)] {
             let res = client.call(list("eve", access)).await.unwrap();
             let item = res.as_map()["methods"].as_list().iter().map(RpcValue::as_map).find(|item| item["method"].as_str() == "createEvent").unwrap().clone();
@@ -2512,7 +2599,7 @@ fn list_methods_returns_minimal_roles() {
         for item in res.as_map()["methods"].as_list().iter().map(RpcValue::as_map) {
             let callable = match item["method"].as_str() {
                 "createEvent" | "createEventOrisImport" => false,
-                "pushReadCard" => true,
+                "pushReadCard" | "pushLivePunch" => true,
                 _ => item["min_role"].as_str() == "Anyone",
             };
             assert_eq!(item["callable"].as_bool(), callable, "{}:{}", item["path"], item["method"]);
