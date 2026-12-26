@@ -129,14 +129,14 @@ impl ReadCard {
 /// Live punch of a station in autosend mode, mirrors the Kotlin `SiLivePunch` of the card readers.
 /// The time is in milliseconds since midnight like [`SiPunch::time`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
-pub struct LivePunch {
+pub struct SiLivePunch {
     #[serde(rename = "cardNumber")]
     pub card_number: i64,
     pub code: i64,
     pub time: SiMillis,
 }
 
-impl LivePunch {
+impl SiLivePunch {
     /// Checks that the time is not past the end of the day.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.time.0 < 0 || self.time >= SiMillis::max_day_time() {
@@ -157,11 +157,11 @@ pub(crate) enum QxChangeData {
     /// Late entry update, `None` drops the late entry `change_id`.
     LateEntry(Option<LateEntry>),
     ReadCard(ReadCard),
-    LivePunch(LivePunch),
+    LivePunch(SiLivePunch),
 }
 
 impl RpcTypeStr for QxChangeData {
-    const RPC_TYPE_STR: &'static str = const_format::concatcp!(LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", LivePunch::RPC_TYPE_STR, "|n");
+    const RPC_TYPE_STR: &'static str = const_format::concatcp!(LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", SiLivePunch::RPC_TYPE_STR, "|n");
 }
 
 impl QxChangeData {
@@ -512,7 +512,7 @@ mod tests {
         smol::block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let db = open_qefeed_db(&dir.path().join("qefeed.sqlite").to_string_lossy()).await.unwrap();
-            let punch = LivePunch { card_number: 8001234, code: 31, time: SiMillis(36_100_250) };
+            let punch = SiLivePunch { card_number: 8001234, code: 31, time: SiMillis(36_100_250) };
             let update = QxChangeUpdate { sender: Some("radio".into()), data: QxChangeData::LivePunch(punch), ..read_card_update(0) };
             assert_eq!(append(&db, &update).await.unwrap(), 1);
             assert_eq!(read(&db, 0, 10).await.unwrap(), [QxChangeUpdate { id: 1, ..update }]);
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn live_punch_time_is_validated() {
-        let punch = |time| LivePunch { card_number: 1, code: 31, time: SiMillis(time) };
+        let punch = |time| SiLivePunch { card_number: 1, code: 31, time: SiMillis(time) };
         assert!(punch(0).validate().is_ok());
         assert!(punch(MAX_DAY_TIME_MS - 1).validate().is_ok());
         assert!(punch(MAX_DAY_TIME_MS).validate().is_err());
@@ -586,9 +586,9 @@ mod tests {
         assert_eq!((card.check_time, card.start_time, card.finish_time), (None, Some(SiMillis(5)), None));
         assert_eq!(
             QxChangeFeedRecord::RPC_TYPE_STR,
-            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s|n:sender,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", LivePunch::RPC_TYPE_STR, "|n:data}"),
+            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s|n:sender,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|", SiLivePunch::RPC_TYPE_STR, "|n:data}"),
         );
-        assert_eq!(LivePunch::RPC_TYPE_STR, "{i:cardNumber,i:code,i:time}");
+        assert_eq!(SiLivePunch::RPC_TYPE_STR, "{i:cardNumber,i:code,i:time}");
         let record = QxChangeFeedRecord::from(QxChangeUpdate { id: 1, ..read_card_update(1) }).to_rpcvalue();
         assert_eq!(record.as_map()["data_type"].as_str(), DATA_TYPE_READ_CARD);
         assert_eq!(record.as_map()["data"], read_card(1).to_rpcvalue());

@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::{EventConfig, eventconfignode};
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, LivePunch, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, SiLivePunch, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, cardcheck, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordWithToken, EventRecordChange, SharedAppState, State};
 
@@ -1112,7 +1112,7 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: P
 
 #[derive(Debug, Serialize, Deserialize, RpcTypeStr)]
 struct PushLivePunchParams {
-    punch: LivePunch,
+    punch: SiLivePunch,
     /// Who sent the punch, e.g. name of the reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender: Option<String>,
@@ -1151,7 +1151,7 @@ async fn push_live_punch(app_state: &SharedAppState, event_id: EventId, params: 
 }
 
 /// Inserts the live punch of `stage` to the master event DB `punches` table, see [`cardcheck::live_punch_record`]. Returns the `punches` ID.
-async fn write_live_punch(qxsql: &LocalEventSqlApi, punch: LivePunch, stage: usize) -> anyhow::Result<qxsql::RecId> {
+async fn write_live_punch(qxsql: &LocalEventSqlApi, punch: SiLivePunch, stage: usize) -> anyhow::Result<qxsql::RecId> {
     qxsql.create_record_with_recchng("punches", &cardcheck::live_punch_record(&punch, i64::try_from(stage)?), None).await
 }
 

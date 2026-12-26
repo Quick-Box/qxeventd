@@ -13,7 +13,7 @@ use qxsql::{RecId, RecOp, RecSqlCommand};
 
 use crate::localdbsqlapi::exec_rec_command;
 use crate::qe::stage_start_date_time_key;
-use crate::qefeed::{LivePunch, ReadCard, SiMillis, SiPunch};
+use crate::qefeed::{SiLivePunch, ReadCard, SiMillis, SiPunch};
 
 /// QuickEvent SI time of a card without the time.
 const NO_SI_TIME: i64 = 0xEEEE;
@@ -48,7 +48,7 @@ pub(crate) fn write_read_card(conn: &Connection, card: &ReadCard, stage: i64) ->
 
 /// `punches` table record of the live punch of `stage`, only the punch itself, no run is assigned.
 /// `time` and `msec` are the time of day in seconds and the msec part of it, like in the `cards` table.
-pub(crate) fn live_punch_record(punch: &LivePunch, stage: i64) -> Record {
+pub(crate) fn live_punch_record(punch: &SiLivePunch, stage: i64) -> Record {
     record_from_slice(&[
         ("code", punch.code.into()),
         ("siId", punch.card_number.into()),
@@ -711,7 +711,7 @@ mod tests {
 
     #[test]
     fn live_punch_record_has_only_the_punch() {
-        let punch = LivePunch { card_number: 777, code: 31, time: SiMillis(START + 100_250) };
+        let punch = SiLivePunch { card_number: 777, code: 31, time: SiMillis(START + 100_250) };
         let expected = record_from_slice(&[
             ("code", 31.into()), ("siId", 777.into()), ("time", 36_100.into()), ("msec", 250.into()), ("stageId", 1.into()),
         ]);
