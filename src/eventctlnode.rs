@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::{EventConfig, eventconfignode};
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, SiLivePunch, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, SiLivePunch, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG, QueuedLateEntry, ChangeResult};
 use crate::{anyhow_to_rpc_error, cardcheck, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordWithToken, EventRecordChange, SharedAppState, State};
 
@@ -104,6 +104,8 @@ impl EventCtlNode {
                 METH_EVENT_LIST_METHODS | METH_EVENT_STATUS | METH_EVENT_IS_OPEN | METH_EVENT_DB_MODE => Anyone,
                 // competitors can change only their own pending late entries, see check_late_entry_change()
                 METH_EVENT_UPDATE_LATE_ENTRY => LoggedIn,
+                // competitors get only their own ones
+                METH_EVENT_QUEUED_LATE_ENTRIES => LoggedIn,
                 METH_EVENT_UPDATE_RUN | METH_EVENT_UPDATE_COMPETITOR | METH_EVENT_TRANSACTION_BATCH => Organizer,
                 METH_EVENT_CLOSE | METH_SET_EVENT_DB_MODE => TokenHolder,
                 _ => return None,
@@ -271,6 +273,8 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
 ];
 
 const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
+const METH_EVENT_QUEUED_LATE_ENTRIES: &str = "queuedLateEntries";
+const SIG_QUEUED_LATE_ENTRIES_CHNG: &str = "queuedLateEntriesChng";
 const METH_EVENT_UPDATE_RUN: &str = "updateRun";
 const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
 const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
@@ -281,7 +285,17 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
     MetaMethod::new_static(
+        // in Replica DB mode the update is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
+        // for a new late entry, queued_id edits or cancels (no late_entry) a queued one, see queuedLateEntries
         METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Write, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
+    ),
+    MetaMethod::new_static(
+        // organizers get late entries of all the users, the others only their own ones
+        // the signal has no data, they depend on the caller
+        METH_EVENT_QUEUED_LATE_ENTRIES, Flags::UserIDRequired, AccessLevel::Write, QueuedLateEntriesParams::RPC_TYPE_STR,
+        const_format::concatcp!("[", QueuedLateEntry::RPC_TYPE_STR, "]"),
+        &[(SIG_QUEUED_LATE_ENTRIES_CHNG, Some("n"))],
+        "Late entry updates of the stage waiting for QuickEvent in Replica DB mode",
     ),
     MetaMethod::new_static(
         METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, "b|i", &[], "",
@@ -752,14 +766,37 @@ pub(crate) async fn request_handler(
                                 if !matches!(db_mode, EventDbMode::Master | EventDbMode::Replica) {
                                     return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode")));
                                 }
+                                let is_organizer = caller_event_role(&rq, &app_state, event_id).await.is_some_and(|role| role >= EventRole::Organizer);
+                                if let Some(queued_id) = params.queued_id {
+                                    if db_mode != EventDbMode::Replica {
+                                        return Err(not_queued_error(queued_id));
+                                    }
+                                    return change_queued_late_entry(&app_state, event_id, queued_id, params.late_entry, &user_id, is_organizer, &client_cmd_tx).await;
+                                }
                                 if db_mode == EventDbMode::Replica {
                                     // QuickEvent picks the update up from the qxChangesFeed, checks it and applies it to the master DB.
                                     return append_late_entry_update(&app_state, event_id, params, user_id, &client_cmd_tx).await;
                                 }
                                 let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
-                                let is_organizer = caller_event_role(&rq, &app_state, event_id).await.is_some_and(|role| role >= EventRole::Organizer);
                                 check_late_entry_change(&qxsql, &params, &user_id, is_organizer).await?;
                                 write_late_entry_change(&qxsql, params, user_id, chrono::Utc::now().fixed_offset()).await
+                            })
+                        },
+                        METH_EVENT_QUEUED_LATE_ENTRIES => {
+                            let params = match from_rpcvalue::<QueuedLateEntriesParams>(rq.param().unwrap_or_default()) {
+                                Ok(params) => params,
+                                Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
+                            };
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
+                                let is_organizer = caller_event_role(&rq, &app_state, event_id).await.is_some_and(|role| role >= EventRole::Organizer);
+                                let owner = if is_organizer { None } else { Some(sanitize_user_id(&rq).unwrap_or_default()) };
+                                let entries = queued_late_entries(&app_state, event_id, &client_cmd_tx).await.map_err(anyhow_to_rpc_error)?;
+                                let entries: Vec<RpcValue> = entries.into_iter()
+                                    .filter(|entry| entry.stage_id == Some(params.stage_id))
+                                    .filter(|entry| owner.is_none() || entry.user_id.as_deref() == owner)
+                                    .map(|entry| entry.to_rpcvalue())
+                                    .collect();
+                                Ok(RpcValue::from(entries))
                             })
                         },
                         METH_EVENT_UPDATE_RUN => {
@@ -928,7 +965,7 @@ pub(crate) async fn request_handler(
             }
         }
         EventCtlNode::QxChangesFeedNode(event_id) => {
-            resolve_feed_request(rq, app_state, event_id, QXCHANGES_FEED_NODE_METHODS).await
+            resolve_feed_request(rq, app_state, client_cmd_tx, event_id, QXCHANGES_FEED_NODE_METHODS).await
         }
         EventCtlNode::PullEventDbFileNode(event_id) => {
             let methods = PULL_EVENT_DB_FILE_NODE_METHODS;
@@ -996,7 +1033,7 @@ fn take_read_generation(rq: &mut RpcMessage) -> anyhow::Result<Option<i64>> {
 }
 
 /// Handles a request of the event qefeed DB record log node.
-async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_id: EventId, methods: &'static [MetaMethod]) -> RequestHandlerResult {
+async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, client_cmd_tx: ClientCommandSender, event_id: EventId, methods: &'static [MetaMethod]) -> RequestHandlerResult {
     match Method::from_request(&rq) {
         Method::Dir(dir) => dir.resolve(methods),
         Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
@@ -1012,9 +1049,14 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
                 let result = match op {
                     FeedOp::LastId => qefeed::last_id(&db).await.map(RpcValue::from),
                     FeedOp::Count => qefeed::count(&db).await.map(RpcValue::from),
-                    FeedOp::Read { ids_above, count } => qefeed::read(&db, ids_above, count).await
-                        .map(|updates| updates.into_iter().map(|update| QxChangeFeedRecord::from(update).to_rpcvalue()).collect::<Vec<_>>().into()),
-                    FeedOp::Trim { up_to_id } => trim_feed(&app_state, event_id, &db, up_to_id).await.map(RpcValue::from),
+                    FeedOp::Read { ids_above, count } => qefeed::deliver(&db, ids_above, count).await
+                        .map(|updates| {
+                            if updates.iter().any(|update| matches!(update.data, QxChangeData::LateEntry(_))) {
+                                emit_queued_late_entries_chng(&client_cmd_tx, event_id);
+                            }
+                            updates.into_iter().map(|update| QxChangeFeedRecord::from(update).to_rpcvalue()).collect::<Vec<_>>().into()
+                        }),
+                    FeedOp::Trim { up_to_id } => trim_feed(&app_state, event_id, &db, up_to_id, &client_cmd_tx).await.map(RpcValue::from),
                 };
                 result.map_err(anyhow_to_rpc_error)
             })
@@ -1029,11 +1071,26 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
 ///
 /// The refusal does not prevent changes from being applied twice, QuickEvent has to trim
 /// the changes it applied before the event leaves Replica DB mode.
-async fn trim_feed(app_state: &SharedAppState, event_id: EventId, db: &async_sqlite::Pool, up_to_id: i64) -> anyhow::Result<i64> {
+async fn trim_feed(app_state: &SharedAppState, event_id: EventId, db: &async_sqlite::Pool, up_to_id: i64, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<i64> {
     if app_state.event_db_mode(event_id).await? == EventDbMode::Master {
         anyhow::bail!("Event {event_id} qxChangesFeed cannot be trimmed in Master DB mode");
     }
-    qefeed::trim(db, up_to_id).await
+    // the signal is not emitted for read cards and punches, which can be frequent
+    let has_late_entry = qefeed::queued_late_entries(db).await?.iter().any(|entry| entry.id <= up_to_id);
+    let count = qefeed::trim(db, up_to_id).await?;
+    if has_late_entry {
+        emit_queued_late_entries_chng(client_cmd_tx, event_id);
+    }
+    Ok(count)
+}
+
+/// Tells clients to read the `queuedLateEntries` again.
+fn emit_queued_late_entries_chng(client_cmd_tx: &ClientCommandSender, event_id: EventId) {
+    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}"), SIG_QUEUED_LATE_ENTRIES_CHNG, METH_EVENT_QUEUED_LATE_ENTRIES)
+        .with_param(RpcValue::null());
+    if let Err(err) = client_cmd_tx.send_message(message) {
+        warn!("Failed to send {SIG_QUEUED_LATE_ENTRIES_CHNG} signal for event {event_id}: {err}");
+    }
 }
 
 /// Emits the new last ID of the `eventctl/<event_id>/qxChangesFeed` node.
@@ -1065,8 +1122,17 @@ struct LateEntryParams {
     stage_id: i64,
     change_id: Option<i64>,
     late_entry: Option<LateEntry>, // drop change if None
+    /// Feed record ID of the queued late entry to be edited, or cancelled if `late_entry` is None,
+    /// in Replica DB mode. Its stage and `change_id` are kept, the ones here are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, RpcTypeStr)]
+struct QueuedLateEntriesParams {
+    stage_id: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, RpcTypeStr)]
@@ -1168,6 +1234,16 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
     if params.change_id.is_none() && params.late_entry.is_none() {
         return Err(str_to_rpc_error("Run or Class ID is required"));
     }
+    // A run can have only one pending late entry, QuickEvent would refuse the second one,
+    // when the user could not be told anymore.
+    let new_entry_run_id = params.late_entry.as_ref()
+        .filter(|_| params.change_id.is_none())
+        .map(late_entry_target)
+        .and_then(|(table, id)| (table == "runs").then_some(id));
+    if let Some(run_id) = new_entry_run_id {
+        let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+        check_no_pending_run_change(&qxsql, params.stage_id, run_id).await?;
+    }
     let update = QxChangeUpdate {
         id: 0,
         created: chrono::Utc::now().fixed_offset(),
@@ -1179,9 +1255,87 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
     };
     let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
     let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
-    let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+    let id = match new_entry_run_id {
+        Some(run_id) => qefeed::append_run_late_entry(&db, &update, run_id).await.map_err(anyhow_to_rpc_error)?
+            .ok_or_else(|| str_to_rpc_error("The run has a late entry waiting for QuickEvent already"))?,
+        None => qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?,
+    };
     emit_feed_last_id_chng(client_cmd_tx, event_id, id);
+    emit_queued_late_entries_chng(client_cmd_tx, event_id);
     Ok(if update.change_id.is_some() { RpcValue::from(true) } else { RpcValue::from(id) })
+}
+
+/// Checks that the replica DB has no pending late entry of the run.
+async fn check_no_pending_run_change(qxsql: &LocalEventSqlApi, stage_id: i64, run_id: i64) -> Result<(), RpcError> {
+    let result = qxsql.query(
+        "SELECT id FROM qxchanges WHERE stage_id = :stage_id AND foreign_table = 'runs' AND foreign_id = :run_id
+            AND data_type = 'LateEntry' AND status = 'Pending'",
+        Some(&record_from_slice(&[("stage_id", stage_id.into()), ("run_id", run_id.into())])),
+    ).await.map_err(anyhow_to_rpc_error)?;
+    if result.rows.is_empty() {
+        Ok(())
+    } else {
+        Err(str_to_rpc_error("The run has a pending late entry already"))
+    }
+}
+
+/// Late entry updates waiting for QuickEvent. The ones QuickEvent has applied, but not trimmed yet
+/// (e.g. the connection was lost meanwhile), are left out once they are replicated to the event DB.
+async fn queued_late_entries(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<Vec<QueuedLateEntry>> {
+    let event = app_state.opened_event(event_id)?;
+    let entries = {
+        let db = event.use_qefeed_db().await?;
+        qefeed::queued_late_entries(&db).await?
+    };
+    let Some(first) = entries.first().filter(|_| entries.iter().any(|entry| entry.delivered)) else {
+        return Ok(entries);
+    };
+    // QuickEvent marks rows by the ID of the last feed record applied to them
+    let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+    let result = qxsql.query(
+        "SELECT id, source_id FROM qxchanges WHERE source = 'qxeventd' AND source_id >= :first_id AND data_type = 'LateEntry'",
+        Some(&record_from_slice(&[("first_id", first.id.into())])),
+    ).await?;
+    let applied: Vec<(i64, i64)> = result.rows.iter()
+        .filter_map(|row| Some((row.first()?.to_int()?, row.get(1)?.to_int()?)))
+        .collect();
+    Ok(entries.into_iter()
+        .filter(|entry| !entry.delivered || !applied.iter().any(|&(id, source_id)| match entry.change_id {
+            Some(change_id) => id == change_id && source_id >= entry.id,
+            None => source_id == entry.id,
+        }))
+        .collect())
+}
+
+fn not_queued_error(queued_id: i64) -> RpcError {
+    str_to_rpc_error(&format!("Late entry {queued_id} is not waiting for QuickEvent anymore"))
+}
+
+/// Edits the queued late entry, or cancels it if `late_entry` is `None`. The same rules as in
+/// [`check_late_entry_change`] apply: only its author or an event organizer can change it
+/// and it stays about the same run or class.
+async fn change_queued_late_entry(app_state: &SharedAppState, event_id: EventId, queued_id: i64, late_entry: Option<LateEntry>, user_id: &str, is_organizer: bool, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+    let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
+    let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+    // the author and the target never change, so they can be checked before the change
+    let entry = qefeed::queued_late_entries(&db).await.map_err(anyhow_to_rpc_error)?
+        .into_iter()
+        .find(|entry| entry.id == queued_id)
+        .ok_or_else(|| not_queued_error(queued_id))?;
+    if !is_organizer && entry.user_id.as_deref() != Some(user_id) {
+        return Err(permission_denied("Only the author or an event organizer can change a late entry"));
+    }
+    if let (Some(old), Some(new)) = (&entry.late_entry, &late_entry) && late_entry_target(old) != late_entry_target(new) {
+        return Err(str_to_rpc_error("A late entry cannot be changed to another run or class"));
+    }
+    match qefeed::change_late_entry(&db, queued_id, late_entry).await.map_err(anyhow_to_rpc_error)? {
+        ChangeResult::Changed => {
+            emit_queued_late_entries_chng(client_cmd_tx, event_id);
+            Ok(RpcValue::from(true))
+        }
+        ChangeResult::Delivered => Err(str_to_rpc_error("The late entry is being processed by QuickEvent, it cannot be changed now")),
+        ChangeResult::NotQueued => Err(not_queued_error(queued_id)),
+    }
 }
 
 /// Writes the late entry change to the master event DB, it has to be checked by [`check_late_entry_change`]
@@ -1247,7 +1401,9 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
         }
         let updates = {
             let db = event.use_qefeed_db().await?;
-            qefeed::read(&db, 0, qefeed::MAX_READ_RECORDS).await?
+            // one by one, a delivered late entry cannot be edited, but the rest has to stay editable
+            // if the replay fails and the event is switched back to Replica DB mode
+            qefeed::deliver(&db, 0, 1).await?
         };
         if updates.is_empty() {
             return Ok(applied);
@@ -1260,6 +1416,9 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
                 let db = event.use_qefeed_db().await?;
                 qefeed::trim_record(&db, update_id).await?;
             }
+            if matches!(update.data, QxChangeData::LateEntry(_)) {
+                emit_queued_late_entries_chng(client_cmd_tx, event_id);
+            }
             match update.data {
                 QxChangeData::LateEntry(late_entry) => {
                     let (Some(stage_id), Some(user_id)) = (update.stage_id, update.user_id) else {
@@ -1269,6 +1428,7 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
                         stage_id,
                         change_id: update.change_id,
                         late_entry,
+                        queued_id: None,
                         issuer: None,
                     };
                     write_late_entry_change(&qxsql, params, user_id, update.created).await

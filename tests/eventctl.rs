@@ -1908,6 +1908,111 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
     });
 }
 
+fn queued_entry(stage: i64, queued_id: i64, class_id: i64) -> String {
+    format!(r#"{{"stage_id":{stage},"queued_id":{queued_id},"late_entry":{{"kind":{{"NewEntry":{{"classId":{class_id}}}}},"lastname":"Dvorak"}}}}"#)
+}
+
+fn cancel_queued(queued_id: i64) -> String {
+    format!(r#"{{"stage_id":2,"queued_id":{queued_id}}}"#)
+}
+
+/// IDs, last names and delivered flags of the queued late entries of stage 2.
+async fn queued_late_entries(client: &mut TestClient, event_id: i64, user: &str) -> Vec<(i64, String, bool)> {
+    let res = client.call(request(&format!("eventctl/{event_id}"), "queuedLateEntries", r#"{"stage_id":2}"#, user, AccessLevel::Write)).await.unwrap();
+    res.as_list().iter().map(|entry| {
+        let entry = entry.as_map();
+        (entry["id"].as_int(), entry["late_entry"].as_map()["lastname"].as_str().to_string(), entry["delivered"].as_bool())
+    }).collect()
+}
+
+fn take_queued_chng_count(client: &mut TestClient, event_id: i64) -> usize {
+    let path = format!("eventctl/{event_id}");
+    let count = client.signals.iter().filter(|sig| sig.method() == Some("queuedLateEntriesChng") && sig.shv_path() == Some(path.as_str())).count();
+    client.signals.clear();
+    count
+}
+
+#[test]
+fn queued_late_entries_are_listed_and_changed_until_delivered() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        client.signals.clear();
+        let entry = |id: i64, name: &str, delivered: bool| (id, name.to_string(), delivered);
+
+        update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap();
+        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        update_late_entry(&mut client, event_id, &new_entry(2, 6), "adam@example.com").await.unwrap();
+        update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
+
+        // competitors see only their own ones, organizers all of them
+        assert_eq!(queued_late_entries(&mut client, event_id, "eve@example.com").await, [entry(1, "Novak", false)]);
+        assert_eq!(queued_late_entries(&mut client, event_id, "olga").await, [entry(1, "Novak", false), entry(2, "Novak", false)]);
+        for user in ["qxanonymous", "bob"] {
+            assert_permission_denied(client.call(request(&format!("eventctl/{event_id}"), "queuedLateEntries", r#"{"stage_id":2}"#, user, AccessLevel::Write)).await);
+        }
+
+        // only the author or an organizer can change them
+        assert_permission_denied(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 5), "adam@example.com").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &cancel_queued(1), "adam@example.com").await);
+        assert_error_contains(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 6), "eve@example.com").await, "another run or class");
+        assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(99), "eve@example.com").await, "not waiting");
+        take_queued_chng_count(&mut client, event_id);
+        // the stage and the author are kept
+        assert_eq!(update_late_entry(&mut client, event_id, &queued_entry(3, 1, 5), "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_eq!(queued_late_entries(&mut client, event_id, "eve@example.com").await, [entry(1, "Dvorak", false)]);
+        assert_eq!(update_late_entry(&mut client, event_id, &cancel_queued(2), "adam@example.com").await.unwrap(), RpcValue::from(true));
+        assert_eq!(queued_late_entries(&mut client, event_id, "olga").await, [entry(1, "Dvorak", false)]);
+        take_queued_chng_count(&mut client, event_id);
+
+        // entries read by QuickEvent cannot be changed
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
+        assert_eq!(feed.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_eq!(queued_late_entries(&mut client, event_id, "eve@example.com").await, [entry(1, "Dvorak", true)]);
+        assert_error_contains(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 5), "eve@example.com").await, "being processed");
+        assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(1), "olga").await, "being processed");
+
+        // an applied entry replicated to the event DB is not listed, even if it is not trimmed yet
+        Connection::open(format!("{}/{event_id}/event.qbe", common::data_dir())).unwrap()
+            .execute("INSERT INTO qxchanges (stage_id, foreign_table, foreign_id, data_type, status, source, source_id) VALUES (2, 'classes', 5, 'LateEntry', 'Pending', 'qxeventd', 1)", []).unwrap();
+        assert!(queued_late_entries(&mut client, event_id, "olga").await.is_empty());
+
+        client.call(qxchanges_feed_request(event_id, "trim", "3", "fanda", AccessLevel::Write)).await.unwrap();
+        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(1), "olga").await, "not waiting");
+
+        // a queued entry cannot be changed in Master DB mode, it is applied already
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        let count = qxchanges_count(&mut client, event_id).await;
+        assert_error_contains(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 5), "eve@example.com").await, "not waiting");
+        assert_eq!(qxchanges_count(&mut client, event_id).await, count);
+    });
+}
+
+#[test]
+fn run_with_pending_late_entry_is_refused_in_replica_mode() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let entry = |stage: i64, run_id: i64, kind: &str| format!(r#"{{"stage_id":{stage},"late_entry":{{"kind":{{"{kind}":{{"runId":{run_id}}}}}}}}}"#);
+        update_late_entry(&mut client, event_id, &entry(2, 8, "Update"), "eve@example.com").await.unwrap();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+
+        // pending in the replica
+        assert_error_contains(update_late_entry(&mut client, event_id, &entry(2, 8, "Update"), "eve@example.com").await, "pending late entry already");
+        // queued
+        update_late_entry(&mut client, event_id, &entry(2, 9, "Update"), "eve@example.com").await.unwrap();
+        assert_error_contains(update_late_entry(&mut client, event_id, &entry(2, 9, "DeleteEntry"), "eve@example.com").await, "waiting for QuickEvent already");
+        update_late_entry(&mut client, event_id, &entry(3, 9, "Update"), "eve@example.com").await.expect("another stage");
+        // it can be made again once the queued one is cancelled
+        update_late_entry(&mut client, event_id, &cancel_queued(1), "eve@example.com").await.unwrap();
+        update_late_entry(&mut client, event_id, &entry(2, 9, "DeleteEntry"), "eve@example.com").await.unwrap();
+    });
+}
+
 #[test]
 fn late_entries_feed_access_rights() {
     smol::block_on(async {
@@ -2014,7 +2119,10 @@ fn queued_change_failing_to_apply_does_not_block_replay() {
         // the second pending change of the same run violates the qxchanges unique index when applied
         let run_entry = r#"{"stage_id":2,"late_entry":{"kind":{"Update":{"runId":9}},"lastname":"Novak"}}"#;
         update_late_entry(&mut client, event_id, run_entry, "eve@example.com").await.unwrap();
-        update_late_entry(&mut client, event_id, run_entry, "olga").await.unwrap();
+        assert_error_contains(update_late_entry(&mut client, event_id, run_entry, "olga").await, "waiting for QuickEvent already");
+        // such a change cannot be queued by the API, it is copied directly in the feed DB
+        Connection::open(format!("{}/{event_id}/qefeed.sqlite", common::data_dir())).unwrap()
+            .execute("INSERT INTO qxchanges (created, user_id, stage_id, data_type, data) SELECT created, 'olga', stage_id, data_type, data FROM qxchanges", []).unwrap();
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
 
         // the replay stops on the failing change, it is trimmed and lost, the following one is kept
