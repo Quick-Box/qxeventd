@@ -1925,11 +1925,18 @@ async fn queued_late_entries(client: &mut TestClient, event_id: i64, user: &str)
     }).collect()
 }
 
-fn take_queued_chng_count(client: &mut TestClient, event_id: i64) -> usize {
+/// Stages and authors carried by each `queuedLateEntriesChng` signal received since the last call.
+fn take_queued_chngs(client: &mut TestClient, event_id: i64) -> Vec<Vec<(i64, String)>> {
     let path = format!("eventctl/{event_id}");
-    let count = client.signals.iter().filter(|sig| sig.method() == Some("queuedLateEntriesChng") && sig.shv_path() == Some(path.as_str())).count();
+    let chngs = client.signals.iter()
+        .filter(|sig| sig.method() == Some("queuedLateEntriesChng") && sig.shv_path() == Some(path.as_str()))
+        .map(|sig| sig.param().unwrap().as_list().iter().map(|chng| {
+            let chng = chng.as_map();
+            (chng["stage_id"].as_int(), chng["user_id"].as_str().to_string())
+        }).collect())
+        .collect();
     client.signals.clear();
-    count
+    chngs
 }
 
 #[test]
@@ -1940,9 +1947,10 @@ fn queued_late_entries_are_listed_and_changed_until_delivered() {
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         client.signals.clear();
         let entry = |id: i64, name: &str, delivered: bool| (id, name.to_string(), delivered);
+        let eve = |stage: i64| (stage, "eve@example.com".to_string());
 
         update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap();
-        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_eq!(take_queued_chngs(&mut client, event_id), [[eve(2)]]);
         update_late_entry(&mut client, event_id, &new_entry(2, 6), "adam@example.com").await.unwrap();
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
 
@@ -1958,19 +1966,20 @@ fn queued_late_entries_are_listed_and_changed_until_delivered() {
         assert_permission_denied(update_late_entry(&mut client, event_id, &cancel_queued(1), "adam@example.com").await);
         assert_error_contains(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 6), "eve@example.com").await, "another run or class");
         assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(99), "eve@example.com").await, "not waiting");
-        take_queued_chng_count(&mut client, event_id);
+        take_queued_chngs(&mut client, event_id);
         // the stage and the author are kept
         assert_eq!(update_late_entry(&mut client, event_id, &queued_entry(3, 1, 5), "olga").await.unwrap(), RpcValue::from(true));
-        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        // the author is signalled, not the organizer who made the change
+        assert_eq!(take_queued_chngs(&mut client, event_id), [[eve(2)]]);
         assert_eq!(queued_late_entries(&mut client, event_id, "eve@example.com").await, [entry(1, "Dvorak", false)]);
         assert_eq!(update_late_entry(&mut client, event_id, &cancel_queued(2), "adam@example.com").await.unwrap(), RpcValue::from(true));
         assert_eq!(queued_late_entries(&mut client, event_id, "olga").await, [entry(1, "Dvorak", false)]);
-        take_queued_chng_count(&mut client, event_id);
+        take_queued_chngs(&mut client, event_id);
 
         // entries read by QuickEvent cannot be changed
         let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(feed.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [1, 3]);
-        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_eq!(take_queued_chngs(&mut client, event_id), [[eve(2), eve(3)]]);
         assert_eq!(queued_late_entries(&mut client, event_id, "eve@example.com").await, [entry(1, "Dvorak", true)]);
         assert_error_contains(update_late_entry(&mut client, event_id, &queued_entry(2, 1, 5), "eve@example.com").await, "being processed");
         assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(1), "olga").await, "being processed");
@@ -1981,7 +1990,7 @@ fn queued_late_entries_are_listed_and_changed_until_delivered() {
         assert!(queued_late_entries(&mut client, event_id, "olga").await.is_empty());
 
         client.call(qxchanges_feed_request(event_id, "trim", "3", "fanda", AccessLevel::Write)).await.unwrap();
-        assert_eq!(take_queued_chng_count(&mut client, event_id), 1);
+        assert_eq!(take_queued_chngs(&mut client, event_id), [[eve(2), eve(3)]]);
         assert_error_contains(update_late_entry(&mut client, event_id, &cancel_queued(1), "olga").await, "not waiting");
 
         // a queued entry cannot be changed in Master DB mode, it is applied already

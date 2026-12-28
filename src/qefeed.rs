@@ -350,13 +350,30 @@ pub(crate) async fn append_run_late_entry(db: &Pool, update: &QxChangeUpdate, ru
     Ok(id)
 }
 
+/// Whose late entry was queued, changed, delivered or removed from the queue, see `queuedLateEntriesChng`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, RpcTypeStr)]
+pub(crate) struct QueuedLateEntryChng {
+    pub stage_id: Option<i64>,
+    /// Author of the late entry, not the user who changed it.
+    pub user_id: Option<String>,
+}
+
+/// Which queued late entries to read, all of them by default.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueuedLateEntryFilter {
+    pub stage_id: Option<i64>,
+    /// Author of the late entry.
+    pub user_id: Option<String>,
+}
+
 /// Late entry updates waiting for QuickEvent, including the delivered ones, which are not trimmed yet.
-pub(crate) async fn queued_late_entries(db: &Pool) -> anyhow::Result<Vec<QueuedLateEntry>> {
-    let rows = db.conn(|conn| {
+pub(crate) async fn queued_late_entries(db: &Pool, filter: QueuedLateEntryFilter) -> anyhow::Result<Vec<QueuedLateEntry>> {
+    let rows = db.conn(move |conn| {
         let mut stmt = conn.prepare(
             const_format::concatcp!("SELECT id, created, user_id, stage_id, change_id, data, status = ?2 FROM qxchanges
-                WHERE ", IS_AVAILABLE, " AND data_type = ?1 ORDER BY id"))?;
-        stmt.query_map(params![DATA_TYPE_LATE_ENTRY, RecordStatus::Delivered], |row| Ok((
+                WHERE ", IS_AVAILABLE, " AND data_type = ?1
+                AND (?3 IS NULL OR stage_id = ?3) AND (?4 IS NULL OR user_id = ?4) ORDER BY id"))?;
+        stmt.query_map(params![DATA_TYPE_LATE_ENTRY, RecordStatus::Delivered, filter.stage_id, filter.user_id], |row| Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
@@ -702,10 +719,10 @@ mod tests {
 
             // only the returned records are delivered
             assert_eq!(deliver(&db, 0, 1).await.unwrap(), expected[..1]);
-            assert!(!queued_late_entries(&db).await.unwrap()[0].delivered);
+            assert!(!queued_late_entries(&db, Default::default()).await.unwrap()[0].delivered);
             assert_eq!(deliver(&db, 0, 10).await.unwrap(), expected);
             assert_eq!(deliver(&db, 0, 10).await.unwrap(), expected);
-            let queued = queued_late_entries(&db).await.unwrap();
+            let queued = queued_late_entries(&db, Default::default()).await.unwrap();
             assert_eq!(queued.iter().map(|q| (q.id, q.delivered)).collect::<Vec<_>>(), [(3, true)]);
             assert_eq!(change_late_entry(&db, 3, None).await.unwrap(), ChangeResult::Delivered);
             assert_eq!(read(&db, 0, 10).await.unwrap(), expected);
@@ -713,6 +730,29 @@ mod tests {
             let statuses = db.conn(|conn| conn.prepare("SELECT status FROM qxchanges ORDER BY id")?
                 .query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()).await.unwrap();
             assert_eq!(statuses, ["Trimmed", "Trimmed", "Delivered"]);
+        });
+    }
+
+    #[test]
+    fn queued_late_entries_are_filtered() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_qefeed_db(&dir.path().join("qefeed.sqlite").to_string_lossy()).await.unwrap();
+            for (user_id, stage_id) in [("eve@example.com", 1), ("eve@example.com", 2), ("adam@example.com", 2)] {
+                let update = QxChangeUpdate { user_id: Some(user_id.into()), stage_id: Some(stage_id), ..late_entry_update(None, Some(new_entry(5))) };
+                append(&db, &update).await.unwrap();
+            }
+            for (stage_id, user_id, expected) in [
+                (None, None, vec![1, 2, 3]),
+                (Some(2), None, vec![2, 3]),
+                (None, Some("eve@example.com"), vec![1, 2]),
+                (Some(2), Some("eve@example.com"), vec![2]),
+                (Some(2), Some(""), vec![]),
+            ] {
+                let filter = QueuedLateEntryFilter { stage_id, user_id: user_id.map(str::to_string) };
+                let ids: Vec<i64> = queued_late_entries(&db, filter.clone()).await.unwrap().iter().map(|entry| entry.id).collect();
+                assert_eq!(ids, expected, "{filter:?}");
+            }
         });
     }
 
@@ -786,7 +826,7 @@ mod tests {
             }
             let db = open_qefeed_db(&file.to_string_lossy()).await.unwrap();
             assert_eq!(read(&db, 0, 10).await.unwrap(), [QxChangeUpdate { id: 2, ..late_entry_update(None, Some(new_entry(5))) }]);
-            assert!(!queued_late_entries(&db).await.unwrap()[0].delivered);
+            assert!(!queued_late_entries(&db, Default::default()).await.unwrap()[0].delivered);
             assert_eq!(last_id(&db).await.unwrap(), 2);
         });
     }
