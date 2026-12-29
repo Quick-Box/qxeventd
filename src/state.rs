@@ -32,6 +32,7 @@ use crate::eventsqlapi::LocalEventSqlApi;
 use crate::generate_api_token;
 use crate::global_config;
 use crate::orisimport::OrisImport;
+use crate::qe::eventconfignode::config_value_changed;
 use crate::qefeed::open_qefeed_db;
 use crate::qxeventconfig::QxEventConfig;
 use crate::rpctype::{RecordChange, RpcTypeStr};
@@ -181,6 +182,12 @@ impl State {
             Self::restore_qe_mount_point_in_broker(event_id, orig_db_mode, &api_token, &rpc_client).await;
         }
         result
+    }
+
+    /// Updates the copy of the event config values in the event record. The broker mount point is not touched.
+    pub(crate) async fn update_event_record_from_config(app_state: &SharedAppState, event_id: EventId, record: EventRecordChange, rpc_client: &ClientCommandSender) -> anyhow::Result<bool> {
+        let db_mode = app_state.event_db_mode(event_id).await?;
+        Self::write_event_record(app_state, event_id, db_mode, record, None, rpc_client).await
     }
 
     /// Writes the record and DB mode changes to the app DB and notifies clients, the broker mount point is not touched.
@@ -689,6 +696,11 @@ pub(crate) async fn remote_db_recchng_monitoring_task(app_state: SharedAppState,
             Ok(recchng) => {
                 if let Err(err) = apply_remote_db_recchng(app_state.clone(), event_id, &recchng, rpc_client.clone()).await {
                     error!("Failed to apply remote db recchng for event {event_id}: {err}");
+                } else if recchng.table.eq_ignore_ascii_case("config")
+                    && let RecId::String(key) = &recchng.id
+                    && let Err(err) = config_value_changed(&app_state, event_id, key, &rpc_client).await
+                {
+                    error!("Failed to process config change {key} of event {event_id}: {err}");
                 }
             }
             Err(err) => error!("Failed to decode event {event_id} recchng signal: {err}"),

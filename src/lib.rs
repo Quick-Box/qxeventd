@@ -134,6 +134,23 @@ pub async fn create_client(app_db_dir: &str) -> anyhow::Result<shvclient::Client
     Ok(build_client(app_state))
 }
 
+/// Like [`create_client`], the init handler returned with the client applies `recchng` signals of the remote event DBs.
+pub async fn create_client_with_recchng_monitoring(app_db_dir: &str) -> anyhow::Result<(shvclient::Client<shvclient::client::Full>, impl FnOnce(ClientCommandSender, ClientEventsReceiver))> {
+    let db_pool = open_app_db(app_db_dir).await?;
+    let app_state = SharedAppState::new(State::new(db_pool, None));
+    let client = build_client(app_state.clone());
+    let init = move |client_cmd_tx: ClientCommandSender, mut client_evt_rx: ClientEventsReceiver| {
+        smol::spawn(async move {
+            while let Ok(event) = client_evt_rx.recv_event().await {
+                if matches!(event, ClientEvent::Connected(_)) {
+                    smol::spawn(state::remote_db_recchng_monitoring_task(app_state.clone(), client_cmd_tx.clone())).detach();
+                }
+            }
+        }).detach();
+    };
+    Ok((client, init))
+}
+
 fn build_client(app_state: SharedAppState) -> shvclient::Client<shvclient::client::Full> {
     shvclient::Client::new()
         .device(DotDeviceNode::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"), Some("00000".into())))

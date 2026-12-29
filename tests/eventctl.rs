@@ -1615,10 +1615,10 @@ fn event_config_node_get_set() {
         assert!(res.contains(r#""get""#) && res.contains(r#""set""#), "{res}");
         assert_eq!(get(&mut client, "stageCount").await, RpcValue::from(1));
 
-        // value can be set only in Master DB mode
+        // value cannot be set in ReadOnly DB mode
         set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
         let err = set(&mut client, "name", r#""Renamed""#).await.unwrap_err();
-        assert!(err.message.contains("Master DB mode"), "{err}");
+        assert!(err.message.contains("Master or Replica DB mode"), "{err}");
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
 
         // neither stranger nor organizer member can set, owner and API token holder can
@@ -1719,6 +1719,91 @@ fn event_config_set_updates_event_record() {
         set(&mut client, "director", r#""Eva""#).await;
         set(&mut client, "currentStage", "2").await;
         assert_eq!(record_chng_count(&client), 0);
+    });
+}
+
+#[test]
+fn event_config_set_in_replica_mode_goes_to_quickevent() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let config = format!("eventctl/{event_id}/config");
+        let set = async |client: &mut TestClient, node: &str, value: &str, user: &str| client
+            .call(request(&format!("{config}/{node}"), "set", value, user, AccessLevel::Write)).await;
+        let get_name = async |client: &mut TestClient| client
+            .call(request(&format!("{config}/name"), "get", "", "eve", AccessLevel::Read)).await.unwrap().as_str().to_string();
+        let remote_sql_path = format!("test/qx/remotedb/{event_id}/sql");
+        let take_remote_calls = |client: &mut TestClient| std::mem::take(&mut client.broker_requests).into_iter()
+            .filter(|rq| rq.shv_path() == Some(remote_sql_path.as_str()))
+            .map(|rq| (rq.method().unwrap().to_string(), rq.param().unwrap().clone()))
+            .collect::<Vec<_>>();
+        let orig_name = get_name(&mut client).await;
+
+        // QuickEvent is not connected
+        assert!(set(&mut client, "name", r#""Renamed""#, "fanda").await.is_err());
+
+        // existing value
+        client.remote_sql = Some(|_, _| true.into());
+        take_remote_calls(&mut client);
+        set(&mut client, "name", r#""Renamed""#, "fanda").await.unwrap();
+        let calls = take_remote_calls(&mut client);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "update");
+        let param = calls[0].1.as_map();
+        assert_eq!((param["table"].as_str(), param["id"].as_str(), param["issuer"].as_str()), ("config", "event.name", "fanda"));
+        assert_eq!(param["record"].to_cpon(), r#"{"cvalue":"Renamed"}"#);
+        // the replica is changed by recchng only
+        assert_eq!(get_name(&mut client).await, orig_name);
+
+        // missing value is inserted with its type
+        client.remote_sql = Some(|method, _| if method == "update" { false.into() } else { "event.date".into() });
+        set(&mut client, "date", r#""2026-11-21""#, "fanda").await.unwrap();
+        let calls = take_remote_calls(&mut client);
+        assert_eq!(calls.iter().map(|(method, _)| method.as_str()).collect::<Vec<_>>(), ["update", "create"]);
+        assert_eq!(calls[1].1.as_map()["record"].to_cpon(), r#"{"ctype":"QDate","cvalue":"2026-11-21","id":"event.date"}"#);
+
+        // refused before QuickEvent is asked
+        assert_error_contains(set(&mut client, "currentStage", "1", "fanda").await, "only in QuickEvent");
+        assert!(set(&mut client, "date", r#""21.11.2026""#, "fanda").await.is_err());
+        assert_permission_denied(set(&mut client, "name", r#""hacked""#, "eve").await);
+        assert!(take_remote_calls(&mut client).is_empty());
+    });
+}
+
+#[test]
+fn quickevent_config_change_updates_event_record() {
+    smol::block_on(async {
+        let mut client = TestClient::new_with_recchng_monitoring().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        // the created event has no name
+        update_event_record(&mut client, event_id, r#"{"name":"Original"}"#, "fanda").await.unwrap();
+        client.signals.clear();
+        client.broker_requests.clear();
+
+        let remote_sql_path = format!("test/qx/remotedb/{event_id}/sql");
+        let recchng = |key: &str, value: &str| format!(r#"{{"table":"config","id":"{key}","record":{{"cvalue":"{value}"}},"op":"Update","issuer":"qe"}}"#);
+        // the last one is the name, so the others are processed when it is
+        for (key, value) in [("event.currentStageId", "1"), ("db.foo", "1"), ("event.place", "Brno"), ("event.name", ""), ("event.name", "By QE")] {
+            client.send_signal(&remote_sql_path, "recchng", &recchng(key, value));
+        }
+        let mut record = event_record(&mut client, event_id, "fanda").await.unwrap();
+        for _ in 0..100 {
+            if record.as_map()["name"].as_str() == "By QE" { break; }
+            assert!(!record.as_map()["name"].as_str().is_empty(), "missing name is not copied");
+            smol::Timer::after(std::time::Duration::from_millis(20)).await;
+            record = event_record(&mut client, event_id, "fanda").await.unwrap();
+        }
+        assert_eq!(record.as_map()["name"].as_str(), "By QE");
+        assert_eq!(record.as_map()["place"].as_str(), "Brno");
+        assert_eq!(record.as_map()["db_mode"].as_str(), "Replica");
+        let name_path = format!("eventctl/{event_id}/config/name");
+        assert!(client.signals.iter().any(|s| s.method() == Some("chng") && s.shv_path() == Some(name_path.as_str()) && s.param() == Some(&"By QE".into())));
+        // QuickEvent is not mounted again
+        assert!(client.broker_requests.iter().all(|rq| rq.method() != Some("setValue")));
     });
 }
 

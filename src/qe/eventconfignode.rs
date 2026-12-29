@@ -7,6 +7,7 @@ use shvrpc::{RpcMessage, metamethod::{AccessLevel, Flags, MetaMethod}};
 use super::{EventConfig, KEY_COUNTRY, KEY_CURRENT_STAGE, KEY_DATE, KEY_DIRECTOR, KEY_MAIN_REFEREE, KEY_NAME, KEY_PLACE, KEY_STAGE_COUNT, KEY_TIME, normalize_date, normalize_time, stage_start_date_time_key};
 use crate::eventctlnode::sanitize_user_id;
 use crate::eventsqlapi::LocalEventSqlApi;
+use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::rpctype::RpcTypeStr;
 use crate::rpcvalueext::RpcValueExt;
 use crate::{anyhow_to_rpc_error, split_first_fragment, str_to_rpc_error};
@@ -102,6 +103,30 @@ impl ConfigNode {
         rest.is_empty().then_some(node)
     }
 
+    /// The value node of the `config` table key with its path, `None` if the key is not in the tree.
+    fn from_config_key(key: &str, config: &EventConfig) -> Option<(Self, String)> {
+        let path = if key == KEY_CURRENT_STAGE {
+            "currentStage".to_string()
+        } else if let Some(field) = key.strip_prefix("event.") {
+            field.to_string()
+        } else {
+            format!("stages/{}", key.strip_prefix("stage.")?.replace('.', "/"))
+        };
+        let node = Self::from_path(&path, config)?;
+        node.value_type().map(|_| (node, path))
+    }
+
+    /// Type of the value in the `config` table of QuickEvent.
+    fn quickevent_type(self) -> &'static str {
+        match self {
+            Self::StageCount | Self::CurrentStage => "int",
+            Self::Date => "QDate",
+            Self::Time => "QTime",
+            Self::StageStartDateTime(_) => "QDateTime",
+            _ => "QString",
+        }
+    }
+
     fn value_type(self) -> Option<ValueType> {
         match self {
             Self::Root | Self::Stages | Self::Stage => None,
@@ -151,15 +176,16 @@ impl ConfigNode {
         }
     }
 
-    /// Change of the event record keeping a copy of the node value, `None` if the value is in the config only.
+    /// Change of the event record keeping a copy of the node value, `None` if the value is in the config only
+    /// or it is not set. Only the place can be cleared, like in the import of the event DB.
     fn event_record_change(self, config: &EventConfig) -> Option<EventRecordChange> {
         let mut change = EventRecordChange::default();
         match self {
-            Self::Name => change.name = Some(config.name.clone()),
+            Self::Name if !config.name.is_empty() => change.name = Some(config.name.clone()),
             Self::Place => change.place = Some(config.place.clone()),
             Self::StageCount => change.stage_count = Some(config.stage_count as i64),
-            Self::Date => change.date = Some(config.date.clone()),
-            Self::Time => change.time = Some(config.time.clone()),
+            Self::Date if !config.date.is_empty() => change.date = Some(config.date.clone()),
+            Self::Time if !config.time.is_empty() => change.time = Some(config.time.clone()),
             _ => return None,
         }
         Some(change)
@@ -221,8 +247,39 @@ async fn set_config_value(sql_api: &LocalEventSqlApi, key: &str, value: &str, is
     Ok(true)
 }
 
+/// Inserts or updates the `config` table value of `key` in QuickEvent, which has the master DB in Replica DB mode.
+/// The replica is updated by the `recchng` QuickEvent emits then, see [`config_value_changed`].
+async fn set_remote_config_value(sql_api: &RemoteEventSqlApi, key: &str, value: &str, quickevent_type: &str, issuer: Option<String>) -> anyhow::Result<()> {
+    let record = record_from_slice(&[("cvalue", value.into())]);
+    if !sql_api.update_record("config", key.into(), &record, issuer.clone()).await? {
+        let record = record_from_slice(&[("id", key.into()), ("cvalue", value.into()), ("ctype", quickevent_type.into())]);
+        sql_api.create_record("config", &record, issuer).await?;
+    }
+    Ok(())
+}
+
+/// Emits `chng` signals of the value changed in the local `config` table and updates the event record, if it has the value too.
+pub(crate) async fn config_value_changed(app_state: &SharedAppState, event_id: EventId, key: &str, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<()> {
+    let sql_api = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+    // the whole config, other values can depend on the changed one, stages on stageCount for example
+    let config = EventConfig::load(&sql_api).await?;
+    let Some((node, path)) = ConfigNode::from_config_key(key, &config) else {
+        return Ok(());
+    };
+    let config_path = format!("eventctl/{event_id}/config");
+    client_cmd_tx.send_message(RpcMessage::new_signal(format!("{config_path}/{path}"), SIG_CHNG).with_param(node.get(&config)))?;
+    client_cmd_tx.send_message(RpcMessage::new_signal(&config_path, SIG_CHNG).with_param(config.to_rpcvalue()))?;
+    if let Some(change) = node.event_record_change(&config) {
+        State::update_event_record_from_config(app_state, event_id, change, client_cmd_tx).await
+            .map_err(|err| anyhow::anyhow!("Event config set, but the event record update failed: {err}"))?;
+    }
+    Ok(())
+}
+
 /// [`EventConfig`] exposed as a node tree, `stages/<n>` is the stage `n` config.
-/// Values can be set only in [`EventDbMode::Master`] DB mode, the event record is updated with those it has too.
+/// Values can be set in [`EventDbMode::Master`] and [`EventDbMode::Replica`] DB mode, in QuickEvent in the latter one,
+/// except the current stage, QuickEvent assigns the cards being read to it.
+/// The event record is updated with those it has too.
 pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: EventId, path: String, app_state: SharedAppState, client_cmd_tx: ClientCommandSender) -> RequestHandlerResult {
     let sql_api = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
     let config = match EventConfig::load(&sql_api).await {
@@ -253,24 +310,21 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
                     let issuer = sanitize_user_id(&rq).map(str::to_owned);
                     m.resolve(methods, async move || {
                         let db_mode = app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)?;
-                        if db_mode != EventDbMode::Master {
-                            return Err(str_to_rpc_error(&format!("Event config can be set only in Master DB mode, current mode: {db_mode:?}")));
+                        if !matches!(db_mode, EventDbMode::Master | EventDbMode::Replica) {
+                            return Err(str_to_rpc_error(&format!("Event config can be set only in Master or Replica DB mode, current mode: {db_mode:?}")));
                         }
                         let (key, value) = node.config_value(rq.param().unwrap_or_default())
                             .map_err(|err| str_to_rpc_error(&err))?;
-                        if !set_config_value(&sql_api, &key, &value, issuer).await.map_err(anyhow_to_rpc_error)? {
+                        if db_mode == EventDbMode::Replica {
+                            if matches!(node, ConfigNode::CurrentStage) {
+                                return Err(str_to_rpc_error("Current stage can be set only in QuickEvent in Replica DB mode"));
+                            }
+                            let remote_api = RemoteEventSqlApi::new(event_id, client_cmd_tx);
+                            set_remote_config_value(&remote_api, &key, &value, node.quickevent_type(), issuer).await.map_err(anyhow_to_rpc_error)?;
                             return Ok(RpcValue::null());
                         }
-                        // reload, other values can depend on the changed one, stages on stageCount for example
-                        let config = EventConfig::load(&sql_api).await.map_err(anyhow_to_rpc_error)?;
-                        let config_path = format!("eventctl/{event_id}/config");
-                        client_cmd_tx.send_message(RpcMessage::new_signal(format!("{config_path}/{path}"), SIG_CHNG).with_param(node.get(&config)))
-                            .map_err(|err| anyhow_to_rpc_error(err.into()))?;
-                        client_cmd_tx.send_message(RpcMessage::new_signal(&config_path, SIG_CHNG).with_param(config.to_rpcvalue()))
-                            .map_err(|err| anyhow_to_rpc_error(err.into()))?;
-                        if let Some(change) = node.event_record_change(&config) {
-                            State::update_event_record(&app_state, event_id, change, client_cmd_tx).await
-                                .map_err(|err| str_to_rpc_error(&format!("Event config set, but the event record update failed: {err}")))?;
+                        if set_config_value(&sql_api, &key, &value, issuer).await.map_err(anyhow_to_rpc_error)? {
+                            config_value_changed(&app_state, event_id, &key, &client_cmd_tx).await.map_err(anyhow_to_rpc_error)?;
                         }
                         Ok(RpcValue::null())
                     })

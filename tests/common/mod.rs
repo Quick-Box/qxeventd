@@ -128,11 +128,24 @@ pub struct TestClient {
 impl TestClient {
     pub async fn new() -> Self {
         data_dir();
-        let (conn_evt_tx, conn_evt_rx) = unbounded();
         let client = qxeventd::create_client("").await.expect("create client");
-        let client_task = smol::spawn(async move {
+        Self::start(|conn_evt_rx| smol::spawn(async move {
             client.mock_run_with_init(|_, _| {}, conn_evt_rx).await.expect("client loop");
-        });
+        }))
+    }
+
+    /// Client applying `recchng` signals of the remote event DBs, see [`TestClient::send_signal`]
+    pub async fn new_with_recchng_monitoring() -> Self {
+        data_dir();
+        let (client, init) = qxeventd::create_client_with_recchng_monitoring("").await.expect("create client");
+        Self::start(|conn_evt_rx| smol::spawn(async move {
+            client.mock_run_with_init(init, conn_evt_rx).await.expect("client loop");
+        }))
+    }
+
+    fn start(run_client: impl FnOnce(UnboundedReceiver<ConnectionEvent>) -> smol::Task<()>) -> Self {
+        let (conn_evt_tx, conn_evt_rx) = unbounded();
+        let client_task = run_client(conn_evt_rx);
         let (conn_cmd_tx, conn_cmd_rx) = unbounded();
         conn_evt_tx.unbounded_send(ConnectionEvent::Connected(conn_cmd_tx)).unwrap();
         Self { conn_evt_tx, conn_cmd_rx, signals: vec![], remote_db_available: true, broker_mounts_available: true, remote_sql: None, broker_requests: vec![], _client_task: client_task }
@@ -140,6 +153,11 @@ impl TestClient {
 
     fn send(&self, msg: &RpcMessage) {
         self.conn_evt_tx.unbounded_send(ConnectionEvent::RpcFrameReceived(msg.to_frame().unwrap())).unwrap();
+    }
+
+    /// Sends a signal of another broker client, qxeventd gets it if it is subscribed.
+    pub fn send_signal(&self, path: &str, signal: &str, param: &str) {
+        self.send(&RpcMessage::new_signal(path, signal).with_param(RpcValue::from_cpon(param).expect("valid cpon")));
     }
 
     async fn next_message(&mut self) -> RpcMessage {
