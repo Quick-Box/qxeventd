@@ -1673,13 +1673,53 @@ fn event_config_node_get_set() {
     });
 }
 
-/// `recchng` signal params of the event `sql` node collected by the client, the collected signals are cleared
+/// `recchng` signal params of the event `sql` node collected by the client, the collected signals are cleared.
+/// Those of the app DB, with the event record, are skipped.
 fn take_recchng_signals(client: &mut TestClient, event_id: i64) -> Vec<RpcValue> {
     std::mem::take(&mut client.signals).into_iter()
-        .filter(|sig| sig.method() == Some("recchng"))
+        .filter(|sig| sig.method() == Some("recchng") && sig.shv_path() != Some("sql"))
         .inspect(|sig| assert!(sig.shv_path().unwrap_or_default().ends_with(&format!("eventctl/{event_id}/sql")), "{sig}"))
         .map(|sig| sig.param().cloned().unwrap_or_else(RpcValue::null))
         .collect()
+}
+
+#[test]
+fn event_config_set_updates_event_record() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        let set = async |client: &mut TestClient, node: &str, value: &str| client
+            .call(request(&format!("eventctl/{event_id}/config/{node}"), "set", value, "fanda", AccessLevel::Write)).await.unwrap();
+        let record_chng_count = |client: &TestClient| client.signals.iter().filter(|s| s.method() == Some("eventRecordChng")).count();
+
+        client.signals.clear();
+        set(&mut client, "name", r#""Renamed""#).await;
+        assert_eq!(record_chng_count(&client), 1);
+        for (node, value) in [("place", r#""Brno""#), ("stageCount", "3"), ("date", r#""2026-11-21""#), ("time", r#""09:30""#)] {
+            set(&mut client, node, value).await;
+        }
+        let res = event_record(&mut client, event_id, "fanda").await.unwrap();
+        let record = res.as_map();
+        assert_eq!(record["name"].as_str(), "Renamed");
+        assert_eq!(record["place"].as_str(), "Brno");
+        assert_eq!(record["stage_count"].as_int(), 3);
+        assert_eq!(record["date"].as_str(), "2026-11-21");
+        assert_eq!(record["time"].as_str(), "09:30:00");
+        assert_eq!(record["owner"].as_str(), "fanda");
+        assert_eq!(record["db_mode"].as_str(), "Master");
+
+        // an empty value is copied too
+        set(&mut client, "place", r#""""#).await;
+        assert_eq!(event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["place"].as_str(), "");
+
+        // values not in the event record do not touch it
+        client.signals.clear();
+        set(&mut client, "director", r#""Eva""#).await;
+        set(&mut client, "currentStage", "2").await;
+        assert_eq!(record_chng_count(&client), 0);
+    });
 }
 
 #[test]

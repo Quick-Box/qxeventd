@@ -10,7 +10,7 @@ use crate::eventsqlapi::LocalEventSqlApi;
 use crate::rpctype::RpcTypeStr;
 use crate::rpcvalueext::RpcValueExt;
 use crate::{anyhow_to_rpc_error, split_first_fragment, str_to_rpc_error};
-use crate::state::{EventDbMode, EventId, SharedAppState};
+use crate::state::{EventDbMode, EventId, EventRecordChange, SharedAppState, State};
 
 pub(crate) const METH_GET: &str = "get";
 pub(crate) const METH_SET: &str = "set";
@@ -151,6 +151,20 @@ impl ConfigNode {
         }
     }
 
+    /// Change of the event record keeping a copy of the node value, `None` if the value is in the config only.
+    fn event_record_change(self, config: &EventConfig) -> Option<EventRecordChange> {
+        let mut change = EventRecordChange::default();
+        match self {
+            Self::Name => change.name = Some(config.name.clone()),
+            Self::Place => change.place = Some(config.place.clone()),
+            Self::StageCount => change.stage_count = Some(config.stage_count as i64),
+            Self::Date => change.date = Some(config.date.clone()),
+            Self::Time => change.time = Some(config.time.clone()),
+            _ => return None,
+        }
+        Some(change)
+    }
+
     /// Config table `(key, value)` to be written for `value`, it must be of the node value type.
     fn config_value(self, value: &RpcValue) -> Result<(String, String), String> {
         let string = || match &value.value {
@@ -208,7 +222,7 @@ async fn set_config_value(sql_api: &LocalEventSqlApi, key: &str, value: &str, is
 }
 
 /// [`EventConfig`] exposed as a node tree, `stages/<n>` is the stage `n` config.
-/// Values can be set only in [`EventDbMode::Master`] DB mode.
+/// Values can be set only in [`EventDbMode::Master`] DB mode, the event record is updated with those it has too.
 pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: EventId, path: String, app_state: SharedAppState, client_cmd_tx: ClientCommandSender) -> RequestHandlerResult {
     let sql_api = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
     let config = match EventConfig::load(&sql_api).await {
@@ -254,6 +268,10 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
                             .map_err(|err| anyhow_to_rpc_error(err.into()))?;
                         client_cmd_tx.send_message(RpcMessage::new_signal(&config_path, SIG_CHNG).with_param(config.to_rpcvalue()))
                             .map_err(|err| anyhow_to_rpc_error(err.into()))?;
+                        if let Some(change) = node.event_record_change(&config) {
+                            State::update_event_record(&app_state, event_id, change, client_cmd_tx).await
+                                .map_err(|err| str_to_rpc_error(&format!("Event config set, but the event record update failed: {err}")))?;
+                        }
                         Ok(RpcValue::null())
                     })
                 }
