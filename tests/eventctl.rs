@@ -2941,3 +2941,30 @@ fn failed_oris_import_creates_no_event() {
         assert!(events.as_list().is_empty(), "{events}");
     });
 }
+
+#[test]
+fn import_courses() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        let path = format!("eventctl/{event_id}");
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let import = |xml: &str, user: &str| request(&path, "importCoursesOcadIofXml3", &format!(r#"{{"stage_id":1,"iof_xml":"{xml}"}}"#), user, AccessLevel::Write);
+        const XML: &str = "<CourseData><RaceCourseData><Course><Name>H10, D10</Name><CourseControl><Control>31</Control></CourseControl></Course></RaceCourseData></CourseData>";
+
+        assert_permission_denied(client.call(import(XML, "eve")).await);
+        let err = client.call(import("<CourseData/>", "fanda")).await.unwrap_err();
+        assert!(err.to_string().contains("no courses"), "{err}");
+
+        client.signals.clear();
+        let result = client.call(import(XML, "fanda")).await.unwrap();
+        assert_eq!(result.get("course_count").unwrap().as_int(), 1);
+        assert!(result.get("unknown_classes").unwrap().as_list().is_empty());
+        let tables = take_recchng_signals(&mut client, event_id).iter().map(|sig| sig.get("table").unwrap().as_str().to_string()).collect::<Vec<_>>();
+        assert_eq!(tables, ["classes", "classes", "courses", "classdefs", "classdefs"]);
+
+        client.call(request(&path, "setEventDbMode", "\"Replica\"", "fanda", AccessLevel::Write)).await.unwrap();
+        let err = client.call(import(XML, "fanda")).await.unwrap_err();
+        assert!(err.to_string().contains("Replica DB mode"), "{err}");
+    });
+}

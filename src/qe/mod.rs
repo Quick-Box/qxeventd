@@ -21,6 +21,55 @@ pub(crate) fn stage_start_date_time_key(stage: usize) -> String {
     format!("stage.{stage}.startDateTime")
 }
 
+pub(crate) const KEY_DISCIPLINE_ID: &str = "event.disciplineId";
+
+/// Event discipline, the values are ORIS IDs, the same as in QuickEvent's `EventConfig::Discipline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discipline {
+    LongDistance = 1,
+    ShortDistance = 2,
+    Sprint = 3,
+    UltralongDistance = 4,
+    Relays = 5,
+    Teams = 6,
+    FreeOrder = 7,
+    NightRace = 9,
+    TempO = 11,
+    MultiStages = 13,
+    MassStart = 14,
+    SprintRelays = 15,
+    KnockOutSprint = 16,
+    Indoor = 19,
+}
+
+impl Discipline {
+    /// `None` if the ID is not known
+    pub(crate) fn from_id(id: i64) -> Option<Self> {
+        Some(match id {
+            1 => Self::LongDistance,
+            2 => Self::ShortDistance,
+            3 => Self::Sprint,
+            4 => Self::UltralongDistance,
+            5 => Self::Relays,
+            6 => Self::Teams,
+            7 => Self::FreeOrder,
+            9 => Self::NightRace,
+            11 => Self::TempO,
+            13 => Self::MultiStages,
+            14 => Self::MassStart,
+            15 => Self::SprintRelays,
+            16 => Self::KnockOutSprint,
+            19 => Self::Indoor,
+            _ => return None,
+        })
+    }
+
+    /// Whether the runners run legs of a team
+    pub(crate) fn is_relays(self) -> bool {
+        matches!(self, Self::Relays | Self::Teams | Self::SprintRelays)
+    }
+}
+
 /// Event config stored in the event database `config` table.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, RpcTypeStr)]
 pub(crate) struct EventConfig {
@@ -132,6 +181,14 @@ pub(crate) fn normalize_time(time: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discipline_ids() {
+        let known = (0..30).filter_map(|id| Discipline::from_id(id).map(|discipline| (id, discipline))).collect::<Vec<_>>();
+        assert_eq!(known.len(), 14);
+        assert!(known.iter().all(|(id, discipline)| *discipline as i64 == *id));
+        assert_eq!(known.iter().filter(|(_, discipline)| discipline.is_relays()).map(|(id, _)| *id).collect::<Vec<_>>(), [5, 6, 15]);
+    }
 
     fn time(time: &str) -> DateTime<FixedOffset> {
         DateTime::parse_from_rfc3339(time).unwrap()

@@ -17,7 +17,7 @@ use futures::future::{try_join, try_join4, try_join_all};
 use roxmltree::{Document, Node};
 use serde_json::Value;
 
-use crate::qe::{normalize_date, normalize_time};
+use crate::qe::{KEY_DISCIPLINE_ID, normalize_date, normalize_time};
 
 pub const DEFAULT_ORIS_URL: &str = "https://oris.ceskyorientak.cz";
 
@@ -165,7 +165,7 @@ impl OrisImport {
         let mut values = vec![
             ("event.importId".to_string(), self.oris_id.to_string(), "int"),
             ("event.sportId".to_string(), self.event.sport_id.to_string(), "int"),
-            ("event.disciplineId".to_string(), self.event.discipline_id.to_string(), "int"),
+            (KEY_DISCIPLINE_ID.to_string(), self.event.discipline_id.to_string(), "int"),
             ("event.currentStageId".to_string(), "1".to_string(), "int"),
             ("event.director".to_string(), self.event.director.clone(), "QString"),
             ("event.mainReferee".to_string(), self.event.main_referee.clone(), "QString"),
@@ -325,7 +325,7 @@ fn unescape_html(text: &str) -> String {
 }
 
 /// Parses an IOF XML 3.0 message with the `root_name` root element.
-fn parse_iof_xml<'a>(xml: &'a str, root_name: &str) -> anyhow::Result<Document<'a>> {
+pub(crate) fn parse_iof_xml<'a>(xml: &'a str, root_name: &str) -> anyhow::Result<Document<'a>> {
     // errors are sent as a plain text with the OK HTTP status
     if !xml.trim_start().starts_with('<') {
         bail!("{}", xml.trim().chars().take(200).collect::<String>());
@@ -459,16 +459,16 @@ fn parse_note(entry: Node) -> Option<String> {
 }
 
 /// Child elements by the local name, ORIS extensions are not in the namespace of the standard.
-fn children<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> impl Iterator<Item = Node<'a, 'i>> {
+pub(crate) fn children<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> impl Iterator<Item = Node<'a, 'i>> {
     node.children().filter(move |child| child.is_element() && child.tag_name().name() == name)
 }
 
-fn child<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+pub(crate) fn child<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     children(node, name).next()
 }
 
 /// Trimmed text of the child element, `None` if it is empty
-fn child_text<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> Option<&'a str> {
+pub(crate) fn child_text<'a, 'i: 'a>(node: Node<'a, 'i>, name: &str) -> Option<&'a str> {
     non_empty(child(node, name)?.text())
 }
 
@@ -476,7 +476,7 @@ fn child_int(node: Node, name: &str) -> Option<i64> {
     child_text(node, name)?.parse().ok()
 }
 
-fn non_empty(text: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
 }
 

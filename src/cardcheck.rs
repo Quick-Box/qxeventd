@@ -12,7 +12,7 @@ use qxsql::sql::{DbValue, RecChng, Record, record_from_slice};
 use qxsql::{RecId, RecOp, RecSqlCommand};
 
 use crate::localdbsqlapi::exec_rec_command;
-use crate::qe::stage_start_date_time_key;
+use crate::qe::{Discipline, KEY_DISCIPLINE_ID, stage_start_date_time_key};
 use crate::qefeed::{SiLivePunch, ReadCard, SiMillis, SiPunch};
 
 /// QuickEvent SI time of a card without the time.
@@ -118,12 +118,11 @@ impl CheckConfig {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<HashMap<String, String>, _>>()?;
         let int = |key: &str| config.get(key).and_then(|value| value.trim().parse::<i64>().ok());
-        let discipline = int("event.disciplineId").unwrap_or_default();
+        let discipline = int(KEY_DISCIPLINE_ID).and_then(Discipline::from_id);
         let stage_start_key = stage_start_date_time_key(usize::try_from(stage)?);
         Ok(Self {
-            // relays, teams, sprint relays
-            is_relays: matches!(discipline, 5 | 6 | 15),
-            is_free_order: discipline == 7,
+            is_relays: discipline.is_some_and(Discipline::is_relays),
+            is_free_order: discipline == Some(Discipline::FreeOrder),
             stage_start: config.get(&stage_start_key).and_then(|value| parse_date_time(value.trim(), None)),
             // the typo is in QuickEvent
             max_check_advance_ms: int("event.cardChechCheckTimeSec").filter(|sec| *sec > 0).map(|sec| sec * 1000),

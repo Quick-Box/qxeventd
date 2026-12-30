@@ -37,6 +37,7 @@ mod qxeventconfig;
 mod qe;
 mod qefeed;
 mod orisimport;
+mod courseimport;
 
 pub use eventctlnode::QX_API_TOKEN;
 pub use filenode::FileStat;
