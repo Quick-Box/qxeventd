@@ -2789,11 +2789,11 @@ fn list_methods_returns_minimal_roles() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
-        let members = r#"{"members":{"olga":"Organizer","bob@example.com":"Banned"}}"#;
+        let members = r#"{"members":{"olga":"Organizer","sam":"Speaker","bob@example.com":"Banned"}}"#;
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{members}}}"#), "fanda").await.unwrap();
         let path = format!("eventctl/{event_id}");
         let list = |user: &str, access: AccessLevel| request(&path, "listMethods", "", user, access);
-        // one method for each role
+        // one method for each role except Speaker, no method requires it yet
         let methods = [
             (format!("{path}/sql"), "query", "Anyone"),
             (path.clone(), "updateLateEntry", "LoggedIn"),
@@ -2807,6 +2807,7 @@ fn list_methods_returns_minimal_roles() {
         for (rq, role, callable_count) in [
             (list("eve", AccessLevel::Config), Some("Anyone"), 1),
             (list("eve@example.com", AccessLevel::Write), Some("LoggedIn"), 2),
+            (list("sam", AccessLevel::Write), Some("Speaker"), 2),
             (list("olga", AccessLevel::Write), Some("Organizer"), 3),
             (token(list("olga", AccessLevel::Write)), Some("TokenHolder"), 4),
             (token(list("fanda", AccessLevel::Write)), Some("Owner"), 5),

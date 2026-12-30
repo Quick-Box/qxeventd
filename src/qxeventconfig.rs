@@ -6,6 +6,7 @@ use crate::rpctype::RpcTypeStr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, RpcTypeStr)]
 pub enum Role {
+    Speaker,
     Organizer,
     Banned,
 }

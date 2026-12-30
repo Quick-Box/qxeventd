@@ -414,6 +414,8 @@ pub(crate) enum EventRole {
     /// A user logged in with an e-mail (`<email>:<broker>`), can make late entries and change own pending ones,
     /// and download the event DB.
     LoggedIn,
+    /// A `Speaker` member, has no rights beyond `LoggedIn` so far.
+    Speaker,
     /// An `Organizer` member, can write to the event DB and manage late entries.
     Organizer,
     /// A caller with the valid event API token (e.g. QuickEvent), can also manage the opened event:
@@ -472,6 +474,8 @@ async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppState, event_id
         EventRole::TokenHolder
     } else if member_role == Some(&Role::Organizer) {
         EventRole::Organizer
+    } else if member_role == Some(&Role::Speaker) {
+        EventRole::Speaker
     } else if user_id.is_some_and(is_logged_in) {
         EventRole::LoggedIn
     } else {
@@ -1560,11 +1564,11 @@ mod tests {
     fn event_record_rpc_types() {
         assert_eq!(
             EventRecord::RPC_TYPE_STR,
-            "{i:id,s:name,s:place,s:date,s:time,i:stage_count,s:owner,{{s[Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode,s|n:api_token}"
+            "{i:id,s:name,s:place,s:date,s:time,i:stage_count,s:owner,{{s[Speaker,Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode,s|n:api_token}"
         );
         assert_eq!(
             UpdateEventRecordParams::RPC_TYPE_STR,
-            "{i:event_id,{s|n:name,s|n:place,s|n:date,s|n:time,i|n:stage_count,s|n:owner,{{s[Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
+            "{i:event_id,{s|n:name,s|n:place,s|n:date,s|n:time,i|n:stage_count,s|n:owner,{{s[Speaker,Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
         );
         assert_eq!(EventDbMode::RPC_TYPE_STR, "s[Archived,ReadOnly,Master,Replica]");
         assert_eq!(ListEventsResult::RPC_TYPE_STR, "[{i:id,s:name,s:place,i:stage_count,s:date,s:time,s:owner,s[Archived,ReadOnly,Master,Replica]:db_mode}]");
@@ -1644,6 +1648,6 @@ mod tests {
     #[test]
     fn roles_are_ordered() {
         use EventRole::*;
-        assert!([Anyone, LoggedIn, Organizer, TokenHolder, Owner, SuperUser].is_sorted_by(|a, b| a < b));
+        assert!([Anyone, LoggedIn, Speaker, Organizer, TokenHolder, Owner, SuperUser].is_sorted_by(|a, b| a < b));
     }
 }
