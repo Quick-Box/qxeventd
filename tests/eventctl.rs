@@ -2524,6 +2524,24 @@ fn transaction_batch_swaps_starts_in_master_mode() {
 }
 
 #[test]
+fn transaction_batch_marks_printed_card_once() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        let sql_path = format!("eventctl/{event_id}/sql");
+        client.call(request(&sql_path, "create", r#"{"table":"cards","record":{"id":7,"siid":777,"stageid":1}}"#, "olga", AccessLevel::Write)).await.unwrap();
+        take_recchng_signals(&mut client, event_id);
+
+        let claim = |printer: i64| format!(
+            r#"{{"commands":[{{"Update":{{"table":"cards","id":7,"record":{{"printerconnectionid":{printer}}},"expected":{{"printerconnectionid":null}}}}}}]}}"#);
+        assert_eq!(transaction_batch(&mut client, event_id, &claim(1), "olga").await.unwrap().to_cpon(), "[7]");
+        assert_eq!(take_recchng_signals(&mut client, event_id).len(), 1);
+        assert_error_contains(transaction_batch(&mut client, event_id, &claim(2), "olga").await, "changed in the meantime");
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+    });
+}
+
+#[test]
 fn transaction_batch_in_replica_mode_goes_to_remote_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;

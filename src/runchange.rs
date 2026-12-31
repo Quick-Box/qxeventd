@@ -74,6 +74,15 @@ pub struct CompetitorsRecord {
     pub registration: Option<String>,
 }
 
+/// Columns of `cards` which can be set, only by `Update` in a batch.
+#[allow(dead_code)] // only the generated change struct is used
+#[derive(RecordChange)]
+#[record_change(derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize))]
+pub struct CardsRecord {
+    /// Who printed the receipt of the card, set by the one who is going to print it, if it is null.
+    pub printerconnectionid: Option<i64>,
+}
+
 /// Access to the master event DB, local or remote, the side holding the DB emits `recchng` with the issuer.
 #[async_trait]
 pub trait EffectiveMasterDbSqlApi: Send + Sync {
@@ -127,7 +136,7 @@ async fn change_record(sql_api: &dyn EffectiveMasterDbSqlApi, table: &str, op: R
 }
 
 /// Executes the commands in the master event DB in a single transaction, returns the record ID for each of them.
-/// Only what [`update_run`] and [`update_competitor`] can change is allowed.
+/// Only what [`update_run`] and [`update_competitor`] can change is allowed, and marking of printed cards, see [`CardsRecord`].
 pub async fn update_batch(sql_api: &dyn EffectiveMasterDbSqlApi, param: TransactionBatchParam) -> anyhow::Result<Vec<RecId>> {
     for (ix, command) in param.commands.iter().enumerate() {
         check_batch_command(command).with_context(|| format!("Batch command {ix}"))?;
@@ -137,6 +146,9 @@ pub async fn update_batch(sql_api: &dyn EffectiveMasterDbSqlApi, param: Transact
 
 fn check_batch_command(command: &RecSqlCommand) -> anyhow::Result<()> {
     let table = command.table();
+    if table == "cards" && !matches!(command, RecSqlCommand::Update { .. }) {
+        bail!("Records of {table} can be only updated");
+    }
     match command {
         RecSqlCommand::Create { record, .. } => {
             let mut record = record.clone();
@@ -167,6 +179,7 @@ fn check_columns(table: &str, record: &Record) -> anyhow::Result<()> {
     let known = match table {
         "runs" => shvproto::from_rpcvalue::<RunsRecordChange>(&value)?.to_record(),
         "competitors" => shvproto::from_rpcvalue::<CompetitorsRecordChange>(&value)?.to_record(),
+        "cards" => shvproto::from_rpcvalue::<CardsRecordChange>(&value)?.to_record(),
         _ => bail!("Table {table} cannot be changed"),
     };
     match record.keys().find(|key| !known.contains_key(*key)) {
@@ -221,6 +234,7 @@ mod tests {
             r#"{"Update":{"table":"runs","id":1,"record":{"starttimems":null},"expected":{"starttimems":5,"siid":null}}}"#,
             r#"{"Create":{"table":"competitors","record":{"id":5,"lastname":"Novak"}}}"#,
             r#"{"Delete":{"table":"runs","id":1}}"#,
+            r#"{"Update":{"table":"cards","id":1,"record":{"printerconnectionid":5},"expected":{"printerconnectionid":null}}}"#,
         ] {
             check(allowed).unwrap();
         }
@@ -233,6 +247,9 @@ mod tests {
             (r#"{"Update":{"table":"runs","id":1,"record":{"siid = 1 --":1}}}"#, "cannot be changed"),
             (r#"{"Update":{"table":"runs","id":1,"record":{"siid":1},"expected":{"1=1 OR siid":1}}}"#, "cannot be changed"),
             (r#"{"Create":{"table":"runs","record":{"id":"x"}}}"#, "must be an integer"),
+            (r#"{"Update":{"table":"cards","id":1,"record":{"runid":1}}}"#, "Column runid of cards cannot be changed"),
+            (r#"{"Create":{"table":"cards","record":{"printerconnectionid":1}}}"#, "can be only updated"),
+            (r#"{"Delete":{"table":"cards","id":1}}"#, "can be only updated"),
         ] {
             let err = check(denied).unwrap_err();
             assert!(err.contains(error), "{denied}: {err}");
