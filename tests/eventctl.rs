@@ -1603,7 +1603,7 @@ fn event_config_node_get_set() {
         assert_eq!(ls(&mut client, &config).await.unwrap(),
             r#"["name","place","country","stageCount","currentStage","date","time","director","mainReferee","stages"]"#);
         assert_eq!(ls(&mut client, &format!("{config}/stages")).await.unwrap(), r#"["1"]"#);
-        assert_eq!(ls(&mut client, &format!("{config}/stages/1")).await.unwrap(), r#"["startDateTime"]"#);
+        assert_eq!(ls(&mut client, &format!("{config}/stages/1")).await.unwrap(), r#"["startDateTime","stationCodes"]"#);
         assert!(ls(&mut client, &format!("{config}/stages/2")).await.is_err());
         assert!(ls(&mut client, &format!("{config}/foo")).await.is_err());
 
@@ -1661,6 +1661,18 @@ fn event_config_node_get_set() {
             root_config.as_map()["stages"].as_list()[1].as_map()["start_date_time"].to_cpon(),
             r#"d"2026-11-21T10:30:00+01""#
         );
+
+        const STATION_CODES: &str = r#"{"alt":{"131":31},"finish":[2],"radio":[31,45]}"#;
+        assert_eq!(get(&mut client, "stages/2/stationCodes").await.to_cpon(), "{}");
+        client.signals.clear();
+        set(&mut client, "stages/2/stationCodes", STATION_CODES).await.unwrap();
+        assert_eq!(get(&mut client, "stages/2/stationCodes").await.to_cpon(), STATION_CODES);
+        assert!(client.signals.iter().any(|s| s.method() == Some("chng") && s.shv_path() == Some(&format!("{config}/stages/2/stationCodes"))));
+        let rows = query_rows(&mut client, event_id, "SELECT cvalue FROM config WHERE id = 'stage.2.stationCodes'").await;
+        assert_eq!(rows[0].as_list()[0].as_str(), r#"{"finish":[2],"radio":[31,45],"alt":{"131":31}}"#);
+        for invalid in ["1", r#"{"radio":[0]}"#, r#"{"radios":[31]}"#, r#"{"alt":{"31":31}}"#] {
+            assert!(set(&mut client, "stages/2/stationCodes", invalid).await.is_err(), "{invalid}");
+        }
 
         set(&mut client, "date", r#""2026-11-21""#).await.unwrap();
         assert_eq!(get(&mut client, "date").await, RpcValue::from("2026-11-21"));
@@ -2765,10 +2777,10 @@ fn push_live_punch_in_master_mode_is_written_to_event_db() {
         let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         client.signals.clear();
 
-        // the punch is just inserted to the current stage, it is not assigned to run 10 of card 777
+        // the punch is inserted to the current stage and assigned to run 10 of card 777, the stage has no start time, so it is midnight
         let punch_id = client.call(push_live_punch_with_sender_request(&api_token, &live_punch_cpon(777), "radio", "reader")).await.expect("push live punch").as_int();
         let rows = query_rows(&mut client, event_id, &format!("SELECT code, siId, time, msec, stageId, runId, timeMs, runTimeMs FROM punches WHERE id = {punch_id}")).await;
-        assert_eq!(rows.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[31,777,36100,250,2,null,null,null]"]);
+        assert_eq!(rows.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[31,777,36100,250,2,10,36100250,36040250]"]);
         let recchngs = take_recchng_signals(&mut client, event_id);
         let recchngs = recchngs.iter().map(|r| r.as_map()).map(|r| (r["table"].as_str(), r["id"].as_int(), r["op"].as_str())).collect::<Vec<_>>();
         assert_eq!(recchngs, [("punches", punch_id, "Insert")]);

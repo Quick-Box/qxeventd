@@ -1,7 +1,7 @@
 pub mod eventconfignode;
 mod stationcodes;
 
-pub(crate) use stationcodes::StationCodes;
+pub(crate) use stationcodes::{PunchKind, StationCodes};
 
 use std::collections::HashMap;
 
@@ -95,6 +95,8 @@ pub(crate) struct EventConfig {
 struct StageConfig {
     #[serde(with = "crate::rpctype::chrono_datetime")]
     start_date_time: DateTime<FixedOffset>,
+    #[serde(default)]
+    station_codes: StationCodes,
 }
 
 impl EventConfig {
@@ -110,6 +112,7 @@ impl EventConfig {
                 start_date_time: config.get(stage_start_date_time_key(stage).as_str())
                     .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
                     .unwrap_or_default(),
+                station_codes: config.get(StationCodes::config_key(stage as i64).as_str()).map(|v| StationCodes::parse(v)).unwrap_or_default(),
             })
             .collect();
         Ok(Self {
@@ -202,7 +205,7 @@ mod tests {
         let config = |starts: &[Option<&str>]| EventConfig {
             stage_count: starts.len(),
             current_stage: 2,
-            stages: starts.iter().map(|start| StageConfig { start_date_time: start.map(time).unwrap_or_default() }).collect(),
+            stages: starts.iter().map(|start| StageConfig { start_date_time: start.map(time).unwrap_or_default(), ..Default::default() }).collect(),
             ..Default::default()
         };
         let config3 = config(&[Some("2026-12-01T10:00:00+01:00"), Some("2026-12-02T10:00:00+01:00"), Some("2026-12-03T10:00:00+01:00")]);

@@ -12,11 +12,14 @@ use qxsql::sql::{DbValue, RecChng, Record, record_from_slice};
 use qxsql::{RecId, RecOp, RecSqlCommand};
 
 use crate::localdbsqlapi::exec_rec_command;
-use crate::qe::{Discipline, StationCodes, KEY_DISCIPLINE_ID, stage_start_date_time_key};
+use crate::qe::{Discipline, PunchKind, StationCodes, KEY_DISCIPLINE_ID, stage_start_date_time_key};
 use crate::qefeed::{SiLivePunch, ReadCard, SiMillis, SiPunch};
 
 /// QuickEvent SI time of a card without the time.
 const NO_SI_TIME: i64 = 0xEEEE;
+
+/// S1, code of the start punches
+const START_1_CODE: i64 = 11;
 
 /// Codes of controls, lower ones are starts, higher ones finishes, like in QuickEvent `CodeDef`.
 const CONTROL_CODES: std::ops::RangeInclusive<i64> = 30..=899;
@@ -46,16 +49,46 @@ pub(crate) fn write_read_card(conn: &Connection, card: &ReadCard, stage: i64) ->
     Ok((card_id, writer.changes))
 }
 
-/// `punches` table record of the live punch of `stage`, only the punch itself, no run is assigned.
-/// `time` and `msec` are the time of day in seconds and the msec part of it, like in the `cards` table.
-pub(crate) fn live_punch_record(punch: &SiLivePunch, stage: i64) -> Record {
-    record_from_slice(&[
-        ("code", punch.code.into()),
+/// Writes the live punch of `stage`, the station code is resolved by the [`StationCodes`] of the stage like QuickEvent does it:
+/// a start punch is saved as S1, a finish one with the same code as QuickEvent uses and an alternative code as the control one.
+/// The run is assigned, unless its card is read out already. A check punch is not saved, it sets the check time of the run,
+/// unless it is set already. It has to be called in a transaction. Returns the `punches` ID, 0 if the punch is not saved,
+/// because it is a check one or it is saved already, and the changes to be signaled.
+pub(crate) fn write_live_punch(conn: &Connection, punch: &SiLivePunch, stage: i64) -> anyhow::Result<(RecId, Vec<RecChng>)> {
+    let mut writer = CardWriter { conn, config: CheckConfig::load(conn, stage)?, stage, changes: vec![] };
+    let time_ms = since_stage_start(writer.config.stage_start_ms(), punch.time.0);
+    let run = writer.find_punch_run(punch.card_number)?;
+    let code = match writer.config.station_codes.punch_kind(punch.code) {
+        PunchKind::Start => START_1_CODE,
+        PunchKind::Finish => FINISH_CODE,
+        PunchKind::Control(code) => code,
+        PunchKind::Check => {
+            if let Some(run) = run && run.check_ms.unwrap_or(0) == 0 {
+                writer.update_run(run.id, &[("checkTimeMs", time_ms.into())])?;
+            }
+            return Ok((RecId::Int(0), writer.changes));
+        }
+    };
+    // the punch can be sent again
+    let is_saved: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM punches WHERE stageId = ?1 AND code = ?2 AND siId = ?3 AND timeMs = ?4)",
+        [stage, code, punch.card_number, time_ms], |row| row.get(0))?;
+    if is_saved {
+        return Ok((RecId::Int(0), writer.changes));
+    }
+    // time and msec are the time of day in seconds and the msec part of it, like in the cards table
+    let record = record_from_slice(&[
+        ("code", code.into()),
         ("siId", punch.card_number.into()),
         ("time", (punch.time.0 / 1000).into()),
         ("msec", (punch.time.0 % 1000).into()),
         ("stageId", stage.into()),
-    ])
+        ("runId", int_or_null(run.as_ref().map(|run| run.id))),
+        ("timeMs", time_ms.into()),
+        ("runTimeMs", int_or_null(run.and_then(|run| run.start_ms).map(|start_ms| time_ms - start_ms))),
+    ]);
+    let punch_id = writer.write(RecSqlCommand::Create { table: "punches".to_string(), record })?;
+    Ok((punch_id, writer.changes))
 }
 
 /// `cards` table record of the card readout, like QuickEvent CardReaderPlugin::saveCardToSql() makes it.
@@ -305,6 +338,14 @@ fn laps(splits: &[(i64, Option<i64>)], precision_ms: i64) -> Vec<Lap> {
     laps
 }
 
+/// Times are in msec since the stage start.
+#[derive(Debug)]
+struct PunchRun {
+    id: i64,
+    start_ms: Option<i64>,
+    check_ms: Option<i64>,
+}
+
 struct CardWriter<'a> {
     conn: &'a Connection,
     config: CheckConfig,
@@ -327,6 +368,19 @@ impl CardWriter<'_> {
     fn update_run(&mut self, run_id: i64, fields: &[(&str, DbValue)]) -> anyhow::Result<()> {
         self.write(RecSqlCommand::Update { table: "runs".to_string(), id: run_id.into(), record: record_from_slice(fields), expected: None })?;
         Ok(())
+    }
+
+    /// Run the live punch belongs to, `None` if there is not just one.
+    /// The runs with the card read out are skipped, no live punch can come after that, the card can be used by another runner then.
+    fn find_punch_run(&self, si_id: i64) -> anyhow::Result<Option<PunchRun>> {
+        let runs = self.conn.prepare("SELECT id, startTimeMs, checkTimeMs FROM runs WHERE stageId = ?1 AND siId = ?2 AND isRunning \
+                AND COALESCE(finishTimeMs, 0) <= 0 AND NOT EXISTS (SELECT 1 FROM cards WHERE cards.runId = runs.id)")?
+            .query_map([self.stage, si_id], |row| Ok(PunchRun { id: row.get(0)?, start_ms: row.get(1)?, check_ms: row.get(2)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if runs.len() != 1 {
+            log::warn!("Live punch of SI: {si_id} is not assigned, it has {} runs without a card read out", runs.len());
+        }
+        Ok(<[PunchRun; 1]>::try_from(runs).ok().map(|[run]| run))
     }
 
     /// Run the card belongs to, or the reason why it has to be assigned manually.
@@ -722,11 +776,53 @@ mod tests {
     }
 
     #[test]
-    fn live_punch_record_has_only_the_punch() {
-        let punch = SiLivePunch { card_number: 777, code: 31, time: SiMillis(START + 100_250) };
-        let expected = record_from_slice(&[
-            ("code", 31.into()), ("siId", 777.into()), ("time", 36_100.into()), ("msec", 250.into()), ("stageId", 1.into()),
-        ]);
-        assert_eq!(live_punch_record(&punch, 1), expected);
+    fn live_punch_gets_run_and_times() {
+        let conn = event_db("INSERT INTO runs (id, competitorId, stageId, siId) VALUES (11, 2, 1, 888);");
+        let punch = |card_number: i64, ms: i64| write_live_punch(&conn, &SiLivePunch { card_number, code: 31, time: SiMillis(START + ms) }, 1).unwrap().0.as_int().unwrap();
+        // runId, time, msec, timeMs, runTimeMs
+        let saved = |id: i64| conn.query_row("SELECT runId, time, msec, timeMs, runTimeMs FROM punches WHERE id = ?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))).unwrap();
+        type Saved = (Option<i64>, i64, i64, i64, Option<i64>);
+        let expected: Saved = (Some(10), 36_100, 250, 100_250, Some(40_250));
+        assert_eq!(saved(punch(777, 100_250)), expected);
+        // the same punch is not saved again
+        assert_eq!(punch(777, 100_250), 0);
+        // run without the start time, unknown card
+        assert_eq!(saved(punch(888, 100_000)), (Some(11), 36_100, 0, 100_000, None));
+        assert_eq!(saved(punch(999, 100_000)), (None, 36_100, 0, 100_000, None));
+
+        // no live punch belongs to a run with the card read out, even without the finish
+        write(&conn, &card(None, None, PUNCHES));
+        assert_eq!(saved(punch(777, 500_000)).0, None::<i64>);
+        // the card is used by another runner then
+        conn.execute("INSERT INTO runs (id, competitorId, stageId, siId, startTimeMs) VALUES (12, 2, 1, 777, 400000)", []).unwrap();
+        assert_eq!(saved(punch(777, 600_000)), (Some(12), 36_600, 0, 600_000, Some(200_000)));
+        // it is not known which one it is
+        conn.execute("INSERT INTO runs (id, competitorId, stageId, siId) VALUES (13, 2, 1, 777)", []).unwrap();
+        assert_eq!(saved(punch(777, 700_000)).0, None);
+        conn.execute("UPDATE runs SET finishTimeMs = 650000 WHERE id = 12", []).unwrap();
+        assert_eq!(saved(punch(777, 800_000)).0, Some(13));
+    }
+
+    #[test]
+    fn live_punch_code_is_resolved() {
+        let conn = event_db(r#"UPDATE config SET cvalue = '{"start":[29],"finish":[2],"check":[5],"alt":{"131":31}}' WHERE id = 'stage.1.stationCodes'"#);
+        let punch = |code: i64, ms: i64, card_number: i64| write_live_punch(&conn, &SiLivePunch { card_number, code, time: SiMillis(START + ms) }, 1).unwrap();
+        for (ix, (code, saved_code)) in [(29, 11), (2, 900), (131, 31), (31, 31), (40, 40)].into_iter().enumerate() {
+            let (id, changes) = punch(code, ix as i64 * 1000, 777);
+            let saved: i64 = conn.query_row("SELECT code FROM punches WHERE id = ?1", [id.as_int().unwrap()], |row| row.get(0)).unwrap();
+            assert_eq!((saved, changes.len()), (saved_code, 1), "{code}");
+        }
+
+        // the first check punch sets the check time, it is not saved, neither is that of an unknown card
+        let check_time = || conn.query_row("SELECT checkTimeMs FROM runs WHERE id = 10", [], |row| row.get::<_, Option<i64>>(0)).unwrap();
+        assert_eq!(punch(5, -60_000, 1).1, []);
+        assert_eq!(check_time(), None);
+        let (id, changes) = punch(5, -60_000, 777);
+        assert_eq!((id.as_int(), changes.len(), changes[0].table.as_str()), (Some(0), 1, "runs"));
+        assert_eq!(check_time(), Some(-60_000));
+        assert_eq!(punch(5, -30_000, 777).1, []);
+        assert_eq!(check_time(), Some(-60_000));
+        assert_eq!(conn.query_row("SELECT count(*) FROM punches", [], |row| row.get::<_, i64>(0)).unwrap(), 5);
     }
 }

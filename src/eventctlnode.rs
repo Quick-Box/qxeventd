@@ -268,7 +268,9 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
     ),
     MetaMethod::new_static(
         // like pushReadCard, but for a punch of a station in autosend mode, e.g. a radio control,
-        // in Master DB mode it is written to the event DB punches table and the punches ID is returned,
+        // in Master DB mode it is written to the event DB punches table and the punches ID is returned, the station code
+        // is resolved by stationCodes of the stage, a check punch only sets the check time of the run,
+        // 0 is returned for it and for a punch saved already,
         // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
         METH_PUSH_LIVE_PUNCH, Flags::UserIDRequired, AccessLevel::Read, PushLivePunchParams::RPC_TYPE_STR, "i", &[], "",
     ),
@@ -1238,8 +1240,8 @@ struct PushLivePunchParams {
     sender: Option<String>,
 }
 
-/// Inserts the live punch to the master event DB `punches` table in Master DB mode, nothing else, see [`cardcheck::live_punch_record`].
-/// Returns the `punches` ID. The punch is queued in the qxChangesFeed in Replica DB mode, like in [`push_read_card`],
+/// Inserts the live punch to the master event DB `punches` table in Master DB mode, see [`cardcheck::write_live_punch`].
+/// Returns the `punches` ID, 0 if the punch is not saved. The punch is queued in the qxChangesFeed in Replica DB mode, like in [`push_read_card`],
 /// the feed record ID is returned then.
 async fn push_live_punch(app_state: &SharedAppState, event_id: EventId, params: PushLivePunchParams, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
     let PushLivePunchParams { punch, sender } = params;
@@ -1270,9 +1272,10 @@ async fn push_live_punch(app_state: &SharedAppState, event_id: EventId, params: 
     }
 }
 
-/// Inserts the live punch of `stage` to the master event DB `punches` table, see [`cardcheck::live_punch_record`]. Returns the `punches` ID.
+/// Writes the live punch of `stage` to the master event DB, see [`cardcheck::write_live_punch`]. Returns the `punches` ID, 0 if the punch is not saved.
 async fn write_live_punch(qxsql: &LocalEventSqlApi, punch: SiLivePunch, stage: usize) -> anyhow::Result<qxsql::RecId> {
-    qxsql.create_record_with_recchng("punches", &cardcheck::live_punch_record(&punch, i64::try_from(stage)?), None).await
+    let stage = i64::try_from(stage)?;
+    qxsql.transaction_with_recchng(move |conn| cardcheck::write_live_punch(conn, &punch, stage)).await
 }
 
 /// Writes the card readout of `stage` to the master event DB, assigns it to a run and updates the run,

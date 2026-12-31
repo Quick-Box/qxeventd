@@ -4,7 +4,7 @@ use shvclient::{ClientCommandSender, clientnode::{META_METHOD_DIR, META_METHOD_L
 use shvproto::{RpcValue, Value};
 use shvrpc::{RpcMessage, metamethod::{AccessLevel, Flags, MetaMethod}};
 
-use super::{EventConfig, KEY_COUNTRY, KEY_CURRENT_STAGE, KEY_DATE, KEY_DIRECTOR, KEY_MAIN_REFEREE, KEY_NAME, KEY_PLACE, KEY_STAGE_COUNT, KEY_TIME, normalize_date, normalize_time, stage_start_date_time_key};
+use super::{EventConfig, StationCodes, KEY_COUNTRY, KEY_CURRENT_STAGE, KEY_DATE, KEY_DIRECTOR, KEY_MAIN_REFEREE, KEY_NAME, KEY_PLACE, KEY_STAGE_COUNT, KEY_TIME, normalize_date, normalize_time, stage_start_date_time_key};
 use crate::eventctlnode::sanitize_user_id;
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
@@ -18,7 +18,7 @@ pub(crate) const METH_SET: &str = "set";
 const SIG_CHNG: &str = "chng";
 
 const EVENT_FIELDS: &[&str] = &["name", "place", "country", "stageCount", "currentStage", "date", "time", "director", "mainReferee", "stages"];
-const STAGE_FIELDS: &[&str] = &["startDateTime"];
+const STAGE_FIELDS: &[&str] = &["startDateTime", "stationCodes"];
 
 const DIR_NODE_METHODS: &[MetaMethod] = &[META_METHOD_DIR, META_METHOD_LS];
 pub(crate) const ROOT_NODE_METHODS: &[MetaMethod] = &[
@@ -28,7 +28,7 @@ pub(crate) const ROOT_NODE_METHODS: &[MetaMethod] = &[
 ];
 
 macro_rules! value_node_methods {
-    ($type:literal) => {
+    ($type:expr) => {
         &[
             META_METHOD_DIR,
             META_METHOD_LS,
@@ -44,12 +44,14 @@ macro_rules! value_node_methods {
 pub(crate) const STRING_NODE_METHODS: &[MetaMethod] = value_node_methods!("s");
 const INT_NODE_METHODS: &[MetaMethod] = value_node_methods!("i");
 const DATETIME_NODE_METHODS: &[MetaMethod] = value_node_methods!("t");
+const STATION_CODES_NODE_METHODS: &[MetaMethod] = value_node_methods!(StationCodes::RPC_TYPE_STR);
 
 #[derive(Debug, Clone, Copy)]
 enum ValueType {
     String,
     Int,
     DateTime,
+    StationCodes,
 }
 
 /// Node of the [`EventConfig`] tree.
@@ -68,6 +70,7 @@ enum ConfigNode {
     Stages,
     Stage,
     StageStartDateTime(usize),
+    StageStationCodes(usize),
 }
 
 impl ConfigNode {
@@ -94,6 +97,7 @@ impl ConfigNode {
                     return match rest {
                         "" => Some(Self::Stage),
                         "startDateTime" => Some(Self::StageStartDateTime(stage)),
+                        "stationCodes" => Some(Self::StageStationCodes(stage)),
                         _ => None,
                     };
                 }
@@ -123,6 +127,7 @@ impl ConfigNode {
             Self::Date => "QDate",
             Self::Time => "QTime",
             Self::StageStartDateTime(_) => "QDateTime",
+            Self::StageStationCodes(_) => "QVariantMap",
             _ => "QString",
         }
     }
@@ -133,6 +138,7 @@ impl ConfigNode {
             Self::Name | Self::Place | Self::Country | Self::Date | Self::Time | Self::Director | Self::MainReferee => Some(ValueType::String),
             Self::StageCount | Self::CurrentStage => Some(ValueType::Int),
             Self::StageStartDateTime(_) => Some(ValueType::DateTime),
+            Self::StageStationCodes(_) => Some(ValueType::StationCodes),
         }
     }
 
@@ -145,6 +151,7 @@ impl ConfigNode {
                 Some(ValueType::String) => STRING_NODE_METHODS,
                 Some(ValueType::Int) => INT_NODE_METHODS,
                 Some(ValueType::DateTime) => DATETIME_NODE_METHODS,
+                Some(ValueType::StationCodes) => STATION_CODES_NODE_METHODS,
             }
         }
     }
@@ -173,6 +180,7 @@ impl ConfigNode {
             Self::Director => config.director.as_str().into(),
             Self::MainReferee => config.main_referee.as_str().into(),
             Self::StageStartDateTime(stage) => config.stage(stage).map_or_else(RpcValue::null, |s| datetime(&s.start_date_time)),
+            Self::StageStationCodes(stage) => config.stage(stage).map_or_else(RpcValue::null, |s| s.station_codes.to_rpcvalue()),
         }
     }
 
@@ -225,6 +233,11 @@ impl ConfigNode {
             Self::Director => one(KEY_DIRECTOR, string()?),
             Self::MainReferee => one(KEY_MAIN_REFEREE, string()?),
             Self::StageStartDateTime(stage) => one(&stage_start_date_time_key(stage), datetime()?.to_rfc3339()),
+            Self::StageStationCodes(stage) => {
+                let codes = shvproto::from_rpcvalue::<StationCodes>(value).map_err(|err| format!("Station codes expected: {err}"))?;
+                codes.validate()?;
+                one(&StationCodes::config_key(stage as i64), serde_json::to_string(&codes).map_err(|err| err.to_string())?)
+            }
         })
     }
 }
