@@ -12,7 +12,7 @@ use qxsql::sql::{DbValue, RecChng, Record, record_from_slice};
 use qxsql::{RecId, RecOp, RecSqlCommand};
 
 use crate::localdbsqlapi::exec_rec_command;
-use crate::qe::{Discipline, KEY_DISCIPLINE_ID, stage_start_date_time_key};
+use crate::qe::{Discipline, StationCodes, KEY_DISCIPLINE_ID, stage_start_date_time_key};
 use crate::qefeed::{SiLivePunch, ReadCard, SiMillis, SiPunch};
 
 /// QuickEvent SI time of a card without the time.
@@ -110,6 +110,7 @@ struct CheckConfig {
     time_precision_ms: i64,
     start_gate_tolerance_ms: i64,
     finish_gate_tolerance_ms: i64,
+    station_codes: StationCodes,
 }
 
 impl CheckConfig {
@@ -134,6 +135,7 @@ impl CheckConfig {
             },
             start_gate_tolerance_ms: int("event.startGateToleranceMs").unwrap_or(3000),
             finish_gate_tolerance_ms: int("event.finishGateToleranceMs").unwrap_or(2000),
+            station_codes: config.get(&StationCodes::config_key(stage)).map(|json| StationCodes::parse(json)).unwrap_or_default(),
         })
     }
 
@@ -174,14 +176,15 @@ impl Run {
 #[derive(Debug, Clone, PartialEq)]
 struct Control {
     code: i64,
-    alt_code: Option<i64>,
+    /// Station codes accepted instead of the code.
+    alt_codes: Vec<i64>,
     /// The control does not work, it need not be punched.
     out_of_order: bool,
 }
 
 impl Control {
     fn is_punched_by(&self, punch: &SiPunch) -> bool {
-        punch.code == self.code || Some(punch.code) == self.alt_code
+        punch.code == self.code || self.alt_codes.contains(&punch.code)
     }
 }
 
@@ -277,7 +280,9 @@ fn check_free_order(card: &ReadCard, course: &Course) -> PunchedControls {
         }
     }
     let splits = card.punches.iter().filter_map(|punch| {
-        let ix = remaining.iter().position(|(_, control)| control.is_punched_by(punch))?;
+        // an alternative code can be the code of another control too
+        let ix = remaining.iter().position(|(_, control)| control.code == punch.code)
+            .or_else(|| remaining.iter().position(|(_, control)| control.is_punched_by(punch)))?;
         Some((remaining.remove(ix).1.code, Some(punch.time.0)))
     }).collect();
     let missing = remaining.iter().filter(|(_, control)| !control.out_of_order).map(|(position, control)| (*position, control.code)).collect();
@@ -381,13 +386,13 @@ impl CardWriter<'_> {
         let [course_id] = course_ids[..] else {
             return Ok(None);
         };
-        let codes = self.conn.prepare("SELECT code, altCode, outOfOrder FROM coursecodes JOIN codes ON codes.id = coursecodes.codeId \
+        let station_codes = &self.config.station_codes;
+        let codes = self.conn.prepare("SELECT code FROM coursecodes JOIN codes ON codes.id = coursecodes.codeId \
                 WHERE courseId = ?1 AND code IS NOT NULL ORDER BY position")?
-            .query_map([course_id], |row| Ok(Control {
-                code: row.get(0)?,
-                alt_code: row.get::<_, Option<i64>>(1)?.filter(|code| *code > 0),
-                out_of_order: row.get(2)?,
-            }))?
+            .query_map([course_id], |row| {
+                let code = row.get(0)?;
+                Ok(Control { code, alt_codes: station_codes.alt_codes(code), out_of_order: station_codes.out_of_order.contains(&code) })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Course {
             finish_code: codes.iter().rev().map(|control| control.code).find(|code| *code >= FINISH_CODE).unwrap_or(FINISH_CODE),
@@ -517,8 +522,8 @@ mod tests {
     fn event_db(sql: &str) -> Connection {
         let conn = create_event_db_in_memory().unwrap();
         conn.execute_batch("
-            INSERT INTO config (id, cvalue) VALUES ('stage.1.startDateTime', '2026-12-01T10:00:00+01:00');
-            INSERT INTO codes (id, code, altCode) VALUES (1, 31, NULL), (2, 32, 132), (3, 33, NULL), (4, 11, NULL), (5, 901, NULL);
+            INSERT INTO config (id, cvalue) VALUES ('stage.1.startDateTime', '2026-12-01T10:00:00+01:00'), ('stage.1.stationCodes', '{\"alt\":{\"132\":32,\"232\":32}}');
+            INSERT INTO codes (id, code) VALUES (1, 31), (2, 32), (3, 33), (4, 11), (5, 901);
             INSERT INTO courses (id, name) VALUES (1, 'A'), (2, '7.1'), (3, '7.2');
             INSERT INTO coursecodes (courseId, position, codeId) VALUES (1, 0, 4), (1, 1, 1), (1, 2, 2), (1, 3, 3), (1, 4, 5), (2, 1, 1), (3, 1, 2);
             INSERT INTO classes (id, name) VALUES (1, 'H21');
@@ -595,7 +600,11 @@ mod tests {
         assert_eq!(flags(&conn, 10), [true, false, false, false]);
         assert_eq!(run_laps(&conn, 10), [[1, 31, 40_000, 40_000], [3, 33, 240_000, 0], [4, 901, 340_000, 100_000]]);
         // it is not mispunch if the control does not work or the alternative code is punched
-        for (sql, punches) in [("UPDATE codes SET outOfOrder = 1 WHERE code = 32", punches.to_vec()), ("", vec![(31, 1), (132, 2), (33, 3)])] {
+        for (sql, punches) in [
+            (r#"UPDATE config SET cvalue = '{"outOfOrder":[32]}' WHERE id = 'stage.1.stationCodes'"#, punches.to_vec()),
+            ("", vec![(31, 1), (132, 2), (33, 3)]),
+            ("", vec![(31, 1), (232, 2), (33, 3)]),
+        ] {
             let conn = event_db(sql);
             assert_eq!(write(&conn, &card(None, Some(400_000), &punches)), (Some(10), None));
             assert_eq!(flags(&conn, 10), [false; 4]);
@@ -607,6 +616,10 @@ mod tests {
         let conn = event_db("INSERT INTO config (id, cvalue) VALUES ('event.disciplineId', '7')");
         assert_eq!(write(&conn, &card(None, Some(400_000), &punches[..3])).1.unwrap(), "Missing codes: 3-33");
         assert_eq!(flags(&conn, 10), [true, false, false, false]);
+        // 33 is an alternative of 31, but it is punched as 33 first
+        let conn = event_db(r#"INSERT INTO config (id, cvalue) VALUES ('event.disciplineId', '7');
+            UPDATE config SET cvalue = '{"alt":{"33":31}}' WHERE id = 'stage.1.stationCodes'"#);
+        assert_eq!(write(&conn, &card(None, Some(400_000), &[(33, 1000), (32, 2000)])).1.unwrap(), "Missing codes: 1-31");
     }
 
     #[test]

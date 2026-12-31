@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,7 +10,7 @@ use qxsql::DbValue;
 use qxsql::sql::{QxSqlApi, record_from_slice};
 use shvclient::ClientCommandSender;
 
-use crate::{localdbsqlapi::LocalDbSqlApi, qe::{normalize_date, normalize_time}, state::{EventRecord, EventRecordChange}};
+use crate::{localdbsqlapi::LocalDbSqlApi, qe::{StationCodes, normalize_date, normalize_time}, state::{EventRecord, EventRecordChange}};
 
 fn check_file_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok()
@@ -350,7 +350,112 @@ const MIGRATIONS: &[Migration] = &[
         version: 31300,
         up: |conn| add_column_if_missing(conn, "clubs", "region", "character varying")
     },
+    // Must match QuickEvent migrate_31400().
+    Migration {
+        version: 31400,
+        up: |conn| {
+            if column_exists(conn, "codes", "altCode")? {
+                move_code_flags_to_config(conn)?;
+            }
+            for column in ["altCode", "outOfOrder", "radio"] {
+                if column_exists(conn, "codes", column)? {
+                    conn.execute_batch(&format!("ALTER TABLE codes DROP COLUMN {column}"))?;
+                }
+            }
+            Ok(())
+        }
+    },
 ];
+
+/// Moves `codes.altCode`, `codes.outOfOrder` and `codes.radio` to [`StationCodes`] of each stage where the code is used,
+/// a code can be shared by courses of more stages. Codes not used in any stage, relay courses for example, are moved to all of them.
+fn move_code_flags_to_config(conn: &Connection) -> anyhow::Result<()> {
+    /// QuickEvent's `CodeDef`: S1 is 11, F1 is 901.
+    const START_1_CODE: i64 = 11;
+    const FINISH_CODE: i64 = 900;
+
+    #[derive(Clone, Copy)]
+    struct CodeFlags {
+        code: i64,
+        alt_code: i64,
+        out_of_order: bool,
+        radio: bool,
+    }
+    const COLUMNS: &str = "codes.code, codes.altCode, codes.outOfOrder, codes.radio";
+    let read_flags = |sql: &str| -> anyhow::Result<Vec<(i64, CodeFlags)>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, CodeFlags {
+            code: row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+            alt_code: row.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+            out_of_order: row.get::<_, Option<bool>>(3)?.unwrap_or_default(),
+            radio: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
+        })))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+
+    let mut stage_codes = BTreeMap::<i64, Vec<CodeFlags>>::new();
+    for (stage, flags) in read_flags(&format!(
+        "SELECT classdefs.stageId, {COLUMNS} FROM codes
+            JOIN coursecodes ON coursecodes.codeId = codes.id
+            JOIN classdefs ON classdefs.courseId = coursecodes.courseId
+            WHERE classdefs.stageId IS NOT NULL
+         UNION
+         SELECT runs.stageId, {COLUMNS} FROM codes
+            JOIN coursecodes ON coursecodes.codeId = codes.id
+            JOIN runs ON runs.courseId = coursecodes.courseId
+            WHERE runs.stageId IS NOT NULL"))?
+    {
+        stage_codes.entry(stage).or_default().push(flags);
+    }
+    let unassigned = read_flags(&format!(
+        "SELECT 0, {COLUMNS} FROM codes
+            WHERE NOT EXISTS (SELECT 1 FROM coursecodes JOIN classdefs ON classdefs.courseId = coursecodes.courseId WHERE coursecodes.codeId = codes.id)
+            AND NOT EXISTS (SELECT 1 FROM coursecodes JOIN runs ON runs.courseId = coursecodes.courseId WHERE coursecodes.codeId = codes.id)
+            ORDER BY codes.id"))?;
+
+    let stage_count: Option<Option<String>> = conn
+        .query_row("SELECT CAST(cvalue AS TEXT) FROM config WHERE id = 'event.stageCount'", [], |row| row.get(0))
+        .optional()?;
+    let stage_count = stage_count.flatten().and_then(|count| count.trim().parse().ok()).unwrap_or(1);
+
+    for stage in 1..=stage_count {
+        let mut codes = stage_codes.remove(&stage).unwrap_or_default();
+        let assigned = codes.iter().map(|flags| flags.code).collect::<BTreeSet<_>>();
+        codes.extend(unassigned.iter().map(|(_, flags)| *flags).filter(|flags| !assigned.contains(&flags.code)));
+
+        let original = StationCodes::load(conn, stage)?;
+        let mut station_codes = original.clone();
+        let mut ambiguous = BTreeSet::new();
+        for CodeFlags { code, alt_code, out_of_order, radio } in codes.into_iter().filter(|flags| flags.code > 0) {
+            if radio {
+                station_codes.radio.insert(code);
+            }
+            if out_of_order {
+                station_codes.out_of_order.insert(code);
+            }
+            if alt_code <= 0 || alt_code == code {
+                continue;
+            }
+            if code == START_1_CODE {
+                station_codes.start.insert(alt_code);
+            } else if code >= FINISH_CODE {
+                station_codes.finish.insert(alt_code);
+            } else {
+                let other = *station_codes.alt.entry(alt_code).or_insert(code);
+                if other != code {
+                    warn!("Stage {stage} alt code {alt_code} is used by codes {other} and {code}, it is not migrated");
+                    ambiguous.insert(alt_code);
+                }
+            }
+        }
+        station_codes.alt.retain(|alt_code, _| !ambiguous.contains(alt_code));
+        if station_codes != original {
+            info!("Moving alt codes, out of order and radio flags to config {}", StationCodes::config_key(stage));
+            station_codes.save(conn, stage)?;
+        }
+    }
+    Ok(())
+}
 
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> anyhow::Result<()> {
     if !column_exists(conn, table, column)? {
@@ -517,6 +622,44 @@ mod tests {
         migrate_event_db_connection(&mut conn).unwrap();
         assert_eq!(read_db_version(&conn).unwrap(), latest_db_version());
         assert!(qxchanges_has_column(&conn, "source_id"));
+    }
+
+    #[test]
+    fn code_flags_are_moved_to_stage_config() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_EVENT_DB_SQL).unwrap();
+        // course 1 is run in the stages 1 and 2, course 2 by a single runner in the stage 2, course 3 is not assigned
+        conn.execute_batch(r#"
+            INSERT INTO config (ckey, cvalue, ctype) VALUES
+                ('event.stageCount', '3', 'int'),
+                ('stage.2.stationCodes', '{"check":[5],"radio":[50]}', 'QVariantMap');
+            INSERT INTO codes (id, code, altCode, outOfOrder, radio) VALUES
+                (1, 11, 29, 0, 0), (2, 31, 131, 0, 1), (3, 32, 140, 1, 0), (4, 901, 2, 0, 0),
+                (5, 33, 140, 0, 0), (6, 34, 34, 0, 1),
+                (7, 31, 231, 0, 0), (8, 40, 0, 0, 1);
+            INSERT INTO courses (id, name) VALUES (1, 'A'), (2, 'B'), (3, '1.1');
+            INSERT INTO coursecodes (courseId, position, codeId) VALUES
+                (1, 0, 1), (1, 1, 2), (1, 2, 3), (1, 3, 4), (2, 1, 5), (2, 2, 6), (3, 1, 7), (3, 2, 8);
+            INSERT INTO classes (id, name) VALUES (1, 'H21');
+            INSERT INTO classdefs (classId, stageId, courseId) VALUES (1, 1, 1), (1, 2, 1), (1, 3, NULL);
+            INSERT INTO competitors (id, classId) VALUES (1, 1);
+            INSERT INTO runs (id, competitorId, stageId, courseId) VALUES (1, 1, 2, 2);
+        "#).unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+
+        for column in ["altCode", "outOfOrder", "radio"] {
+            assert!(!column_exists(&conn, "codes", column).unwrap(), "{column}");
+        }
+        let config = conn.prepare("SELECT cvalue, ctype FROM config WHERE id LIKE 'stage.%.stationCodes' ORDER BY id").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+            .collect::<Result<Vec<(String, String)>, _>>().unwrap();
+        assert_eq!(config, [
+            r#"{"start":[29],"finish":[2],"radio":[31,40],"outOfOrder":[32],"alt":{"131":31,"140":32}}"#,
+            // the alt code 140 is ambiguous there
+            r#"{"start":[29],"finish":[2],"check":[5],"radio":[31,34,40,50],"outOfOrder":[32],"alt":{"131":31}}"#,
+            // the unassigned codes only
+            r#"{"radio":[40],"alt":{"231":31}}"#,
+        ].map(|json| (json.to_string(), "QVariantMap".to_string())));
     }
 
     #[test]

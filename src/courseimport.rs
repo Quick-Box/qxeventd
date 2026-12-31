@@ -11,7 +11,7 @@ use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 
 use crate::orisimport::{child, child_text, children, non_empty, parse_iof_xml};
-use crate::qe::{Discipline, KEY_DISCIPLINE_ID};
+use crate::qe::{Discipline, KEY_DISCIPLINE_ID, StationCodes};
 use crate::rpctype::RpcTypeStr;
 
 /// QuickEvent's `CodeDef`: S1 is 11, F1 is 901.
@@ -61,9 +61,10 @@ pub(crate) struct CourseData {
     person_assignment_count: usize,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Control {
-    alt_code: Option<i64>,
+    /// Codes punched instead of the control code
+    alt_codes: BTreeSet<i64>,
     position: Position,
 }
 
@@ -130,17 +131,14 @@ impl CourseData {
                     }
                     alternatives.push((parse_code(id, control_type).with_context(|| format!("Course {name}"))?, position));
                 }
-                let (code, position, alt_code) = match alternatives.as_slice() {
-                    [] => continue,
-                    [(code, position)] => (*code, *position, None),
-                    [(code, position), (alt_code, _)] => (*code, *position, Some(*alt_code)),
-                    _ => bail!("Course {name} has a control with more than 2 alternative codes"),
-                };
-                // the alternative code belongs to the control, not to the course
-                let control = Control { alt_code, position };
-                if data.controls.insert(code, control).is_some_and(|other| other.alt_code != alt_code) {
+                let Some(&(code, position)) = alternatives.first() else { continue };
+                let alt_codes = alternatives.iter().map(|(alt_code, _)| *alt_code).filter(|alt_code| *alt_code != code).collect::<BTreeSet<_>>();
+                // the alternative codes belong to the control, not to the course
+                let control = Control { alt_codes, position };
+                if data.controls.get(&code).is_some_and(|other| other.alt_codes != control.alt_codes) {
                     bail!("Control {code} has different alternative codes in the courses");
                 }
+                data.controls.insert(code, control);
                 codes.push(code);
             }
             let has_random_order = children(node, "CourseControl").any(|control| matches!(control.attribute("randomOrder"), Some("true" | "1")));
@@ -149,12 +147,20 @@ impl CourseData {
                 bail!("There are more courses named {name}");
             }
         }
+        let mut course_code_by_alt = HashMap::new();
+        for (code, control) in &data.controls {
+            for alt_code in &control.alt_codes {
+                if let Some(other) = course_code_by_alt.insert(*alt_code, *code) {
+                    bail!("Code {alt_code} is an alternative of more controls, {other} and {code}");
+                }
+            }
+        }
         if data.courses.is_empty() {
             bail!("There are no courses in the file");
         }
         for (id, (control_type, position)) in defined {
             if !used_ids.contains(id) && !matches!(control_type, Some("CrossingPoint" | "EndOfMarkedRoute")) {
-                data.controls.entry(parse_code(id, control_type)?).or_insert(Control { alt_code: None, position });
+                data.controls.entry(parse_code(id, control_type)?).or_insert(Control { position, ..Default::default() });
             }
         }
 
@@ -218,13 +224,13 @@ impl CourseData {
         let run_courses = conn.prepare("SELECT runs.id, courses.name FROM runs INNER JOIN courses ON courses.id = runs.courseId WHERE runs.stageId = ?1")?
             .query_map([stage_id], |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())))?
             .collect::<Result<Vec<(i64, String)>, _>>()?;
-        let code_flags = delete_stage_courses(conn, stage_id, &mut changes)?;
+        delete_stage_courses(conn, stage_id, &mut changes)?;
+        self.write_alt_codes(conn, stage_id, &mut changes)?;
 
         let mut code_ids = HashMap::new();
-        let mut insert_code = conn.prepare("INSERT INTO codes (code, altCode, outOfOrder, radio, longitude, latitude, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
-        for (code, Control { alt_code, position }) in &self.controls {
-            let flags = code_flags.get(code).copied().unwrap_or_default();
-            let id = insert_code.insert(params![code, alt_code.or(flags.alt_code), flags.out_of_order, flags.radio, position.longitude, position.latitude, format!("E{stage_id}")])?;
+        let mut insert_code = conn.prepare("INSERT INTO codes (code, longitude, latitude, note) VALUES (?1, ?2, ?3, ?4)")?;
+        for (code, Control { position, .. }) in &self.controls {
+            let id = insert_code.insert(params![code, position.longitude, position.latitude, format!("E{stage_id}")])?;
             code_ids.insert(*code, id);
         }
 
@@ -291,6 +297,23 @@ impl CourseData {
         Ok((result, changes))
     }
 
+    /// Adds the alternative codes to the stage config, those set there for other controls are kept.
+    /// The start and finish ones are not punched by their code, they have none.
+    fn write_alt_codes(&self, conn: &Connection, stage_id: i64, changes: &mut Vec<RecChng>) -> anyhow::Result<()> {
+        let original = StationCodes::load(conn, stage_id)?;
+        let mut station_codes = original.clone();
+        for (code, control) in &self.controls {
+            if !control.alt_codes.is_empty() && (PUNCH_CODE_MIN..FINISH_PUNCH_CODE).contains(code) {
+                station_codes.alt.retain(|_, course_code| course_code != code);
+                station_codes.alt.extend(control.alt_codes.iter().map(|alt_code| (*alt_code, *code)));
+            }
+        }
+        if station_codes != original {
+            changes.push(station_codes.save(conn, stage_id)?);
+        }
+        Ok(())
+    }
+
     fn create_classes_if_none(&self, conn: &Connection, stage_count: i64, changes: &mut Vec<RecChng>) -> anyhow::Result<()> {
         if conn.query_row("SELECT EXISTS (SELECT 1 FROM classes)", [], |row| row.get(0))? {
             return Ok(());
@@ -312,22 +335,13 @@ impl CourseData {
     }
 }
 
-/// Code settings which are not in the file, they are kept for the codes imported again.
-#[derive(Debug, Default, Clone, Copy)]
-struct CodeFlags {
-    alt_code: Option<i64>,
-    out_of_order: bool,
-    radio: bool,
-}
-
 /// Note of the imported courses starts with it, QuickEvent does the same.
 fn note_prefix(stage_id: i64) -> String {
     format!("E{stage_id} ")
 }
 
 /// Deletes the courses of the stage with their codes, except those used in another stage.
-/// Returns the settings of the codes by code.
-fn delete_stage_courses(conn: &Connection, stage_id: i64, changes: &mut Vec<RecChng>) -> anyhow::Result<HashMap<i64, CodeFlags>> {
+fn delete_stage_courses(conn: &Connection, stage_id: i64, changes: &mut Vec<RecChng>) -> anyhow::Result<()> {
     // the imported courses, which are not assigned to any class, are found by the note
     let course_ids = conn.prepare(
         "SELECT id FROM courses
@@ -339,19 +353,12 @@ fn delete_stage_courses(conn: &Connection, stage_id: i64, changes: &mut Vec<RecC
     conn.execute("UPDATE classdefs SET courseId = NULL WHERE stageId = ?1", [stage_id])?;
     conn.execute("UPDATE runs SET courseId = NULL WHERE stageId = ?1 AND courseId IS NOT NULL", [stage_id])?;
 
-    let mut flags = HashMap::new();
     let mut code_ids = HashSet::new();
     for course_id in course_ids {
-        let codes = conn.prepare_cached(
-            "SELECT codes.id, codes.code, codes.altCode, codes.outOfOrder, codes.radio
-             FROM coursecodes INNER JOIN codes ON codes.id = coursecodes.codeId
-             WHERE coursecodes.courseId = ?1 AND codes.code IS NOT NULL")?
-            .query_map([course_id], |row| Ok((row.get(0)?, row.get(1)?, CodeFlags { alt_code: row.get(2)?, out_of_order: row.get(3)?, radio: row.get(4)? })))?
-            .collect::<Result<Vec<(i64, i64, CodeFlags)>, _>>()?;
-        for (code_id, code, code_flags) in codes {
-            code_ids.insert(code_id);
-            flags.insert(code, code_flags);
-        }
+        let codes = conn.prepare_cached("SELECT codeId FROM coursecodes WHERE courseId = ?1 AND codeId IS NOT NULL")?
+            .query_map([course_id], |row| row.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        code_ids.extend(codes);
         let is_used: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM classdefs WHERE courseId = ?1) OR EXISTS (SELECT 1 FROM runs WHERE courseId = ?1)",
             [course_id], |row| row.get(0))?;
@@ -367,7 +374,7 @@ fn delete_stage_courses(conn: &Connection, stage_id: i64, changes: &mut Vec<RecC
         conn.execute(&format!("DELETE FROM codes WHERE id = ?1 AND {UNUSED}"), [code_id])?;
     }
     conn.execute(&format!("DELETE FROM codes WHERE note = ?1 AND {UNUSED}"), [format!("E{stage_id}")])?;
-    Ok(flags)
+    Ok(())
 }
 
 fn rec_chng(table: &str, id: i64, op: RecOp, fields: &[(&str, DbValue)]) -> RecChng {
@@ -554,8 +561,9 @@ mod tests {
         let conn = event_db(CLASSES);
         import(&conn, &sample(""), 1).unwrap();
         import(&conn, &sample(""), 2).unwrap();
+        const STATION_CODES: &str = r#"{"radio":[31],"alt":{"131":31}}"#;
+        conn.execute("INSERT INTO config (id, cvalue) VALUES ('stage.1.stationCodes', ?1)", [STATION_CODES]).unwrap();
         conn.execute_batch("
-            UPDATE codes SET radio = 1, altCode = 131 WHERE code = 31 AND note = 'E1';
             INSERT INTO courses (name, note) VALUES ('mine', 'by hand');
             INSERT INTO competitors (id, classId) VALUES (1, 1);
             INSERT INTO runs (id, competitorId, stageId, courseId) SELECT 1, 1, 1, id FROM courses WHERE name = 'Zaci' AND note LIKE 'E1 %';
@@ -564,8 +572,7 @@ mod tests {
         let (result, _) = import(&conn, &sample(""), 1).unwrap();
         assert_eq!(result, ImportCoursesResult { course_count: 2, unknown_classes: vec!["Zaci".into()], classes_without_course: vec!["H-21".into()], ..Default::default() });
         assert_eq!((count(&conn, "courses"), count(&conn, "coursecodes"), count(&conn, "codes")), (5, 16, 10));
-        let radio: (String, i64) = conn.query_row("SELECT note, altCode FROM codes WHERE radio", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-        assert_eq!(radio, ("E1".to_string(), 131));
+        assert_eq!(station_codes(&conn, 1).as_deref(), Some(STATION_CODES));
         assert_eq!(count(&conn, "runs INNER JOIN courses ON courses.id = courseId WHERE courses.name = 'Zaci'"), 2);
 
         let other = xml(&format!("<RaceCourseData>{}</RaceCourseData>", course("H10", &["S1", "40", "F1"])));
@@ -600,9 +607,13 @@ mod tests {
         format!("<ClassCourseAssignment><ClassName>{class}</ClassName>{course}</ClassCourseAssignment>")
     }
 
-    /// `position-code/altCode` of all the courses
+    fn station_codes(conn: &Connection, stage_id: i64) -> Option<String> {
+        conn.query_row("SELECT cvalue FROM config WHERE id = ?1", [StationCodes::config_key(stage_id)], |row| row.get(0)).optional().unwrap()
+    }
+
+    /// `position-code` of all the courses
     fn course_codes(conn: &Connection) -> Vec<String> {
-        conn.prepare("SELECT position || '-' || code || COALESCE('/' || altCode, '') FROM coursecodes INNER JOIN codes ON codes.id = codeId ORDER BY courseId, position").unwrap()
+        conn.prepare("SELECT position || '-' || code FROM coursecodes INNER JOIN codes ON codes.id = codeId ORDER BY courseId, position").unwrap()
             .query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     }
 
@@ -622,12 +633,24 @@ mod tests {
     fn alternative_controls() {
         let course = |name: &str, controls: &str| format!("<Course><Name>{name}</Name><CourseControl>{controls}</CourseControl></Course>");
         const TWO: &str = "<Control>31</Control><Control>32</Control>";
+        const THREE: &str = "<Control>31</Control><Control>32</Control><Control>33</Control>";
         let conn = event_db("");
+        let (_, changes) = import(&conn, &race(&course("A", THREE)), 1).unwrap();
+        assert_eq!(course_codes(&conn), ["1-31"]);
+        assert_eq!(station_codes(&conn, 1).as_deref(), Some(r#"{"alt":{"32":31,"33":31}}"#));
+        assert_eq!(station_codes(&conn, 2), None);
+        assert_eq!(changes.iter().filter(|change| change.table == "config").count(), 1);
+        // the codes in the file replace those of the control, the other ones are kept
+        conn.execute(r#"UPDATE config SET cvalue = '{"radio":[31],"alt":{"33":31,"140":40}}' WHERE id = 'stage.1.stationCodes'"#, []).unwrap();
         import(&conn, &race(&course("A", TWO)), 1).unwrap();
-        assert_eq!(course_codes(&conn), ["1-31/32"]);
+        assert_eq!(station_codes(&conn, 1).as_deref(), Some(r#"{"radio":[31],"alt":{"32":31,"140":40}}"#));
+        // nothing is changed by a file without them
+        let (_, changes) = import(&conn, &race(&course("A", "<Control>31</Control>")), 1).unwrap();
+        assert!(changes.iter().all(|change| change.table != "config"));
         // it would be accepted in B too
         assert!(CourseData::parse(&race(&(course("A", TWO) + &course("B", "<Control>31</Control>"))), 1).is_err());
-        assert!(CourseData::parse(&race(&course("A", &format!("{TWO}<Control>33</Control>"))), 1).is_err());
+        // 32 would be ambiguous
+        assert!(CourseData::parse(&race(&(course("A", TWO) + &course("B", "<Control>40</Control><Control>32</Control>"))), 1).is_err());
     }
 
     #[test]

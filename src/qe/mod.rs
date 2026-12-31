@@ -1,4 +1,7 @@
 pub mod eventconfignode;
+mod stationcodes;
+
+pub(crate) use stationcodes::StationCodes;
 
 use std::collections::HashMap;
 
