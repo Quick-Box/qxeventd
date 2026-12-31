@@ -2963,6 +2963,15 @@ fn import_courses() {
         let tables = take_recchng_signals(&mut client, event_id).iter().map(|sig| sig.get("table").unwrap().as_str().to_string()).collect::<Vec<_>>();
         assert_eq!(tables, ["classes", "classes", "courses", "classdefs", "classdefs"]);
 
+        let import_txt = |txt: &str, user: &str| request(&path, "importCoursesOcadTxt", &format!(r#"{{"stage_id":1,"txt":"{txt}"}}"#), user, AccessLevel::Write);
+        const TXT: &str = r"Title\nD10, H10\t2,4\t25\t1\tS1-31-F1";
+        assert_permission_denied(client.call(import_txt(TXT, "eve")).await);
+        let err = client.call(import_txt("D10 2,4", "fanda")).await.unwrap_err();
+        assert!(err.to_string().contains("no courses"), "{err}");
+        let result = client.call(import_txt(TXT, "fanda")).await.unwrap();
+        assert_eq!(result.get("course_count").unwrap().as_int(), 1);
+        assert!(result.get("classes_without_course").unwrap().as_list().is_empty());
+
         client.call(request(&path, "setEventDbMode", "\"Replica\"", "fanda", AccessLevel::Write)).await.unwrap();
         let err = client.call(import(XML, "fanda")).await.unwrap_err();
         assert!(err.to_string().contains("Replica DB mode"), "{err}");

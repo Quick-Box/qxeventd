@@ -1,4 +1,4 @@
-//! Import of courses from the IOF XML 3.0 `CourseData` exported by OCAD.
+//! Import of courses from the IOF XML 3.0 `CourseData` or the courses TXT exported by OCAD.
 //!
 //! Data are stored the same way as QuickEvent does it, see `ClassesPlugin::createCourses()` there.
 
@@ -27,7 +27,15 @@ pub(crate) struct ImportCoursesParams {
     pub iof_xml: String,
 }
 
-/// Result of `importCoursesOcadIofXml3`, the names tell what the organizer has to fix by hand.
+/// Param of `importCoursesOcadTxt`
+#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+pub(crate) struct ImportCoursesTxtParams {
+    pub stage_id: i64,
+    /// See [`ocad_txt_to_iof_xml`]
+    pub txt: String,
+}
+
+/// Result of `importCoursesOcadIofXml3` and `importCoursesOcadTxt`, the names tell what the organizer has to fix by hand.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub(crate) struct ImportCoursesResult {
     pub course_count: i64,
@@ -412,6 +420,55 @@ fn meters(node: Node, name: &str) -> i64 {
     child_text(node, name).and_then(|text| text.parse::<f64>().ok()).map_or(0, |meters| meters.round() as i64)
 }
 
+/// Converts the courses TXT exported by OCAD to the IOF XML 3.0 `CourseData`.
+///
+/// There is a course on each line, `classes<TAB>length in km<TAB>climb<TAB>control count<TAB>S1-31-32-F1`,
+/// the first line can be a title. Classes are separated like `D10, H10`.
+pub(crate) fn ocad_txt_to_iof_xml(txt: &str) -> anyhow::Result<String> {
+    let mut courses = String::new();
+    let mut assignments = String::new();
+    let lines = txt.trim_start_matches('\u{feff}').lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
+    for (index, (line_index, line)) in lines.enumerate() {
+        if index == 0 && !line.trim().contains('\t') {
+            continue;
+        }
+        let line_number = line_index + 1;
+        let columns = line.split('\t').map(str::trim).collect::<Vec<_>>();
+        let [name, length, climb, _control_count, codes, rest @ ..] = columns.as_slice() else {
+            bail!("Line {line_number}: 5 columns separated by tabs expected, got {}", columns.len());
+        };
+        if name.is_empty() || codes.is_empty() || rest.iter().any(|column| !column.is_empty()) {
+            bail!("Line {line_number}: class, length, climb, control count and controls expected");
+        }
+        let number = |text: &str, what: &str| -> anyhow::Result<f64> {
+            if text.is_empty() {
+                return Ok(0.);
+            }
+            text.replace(',', ".").parse::<f64>().ok().filter(|number| number.is_finite() && *number >= 0.)
+                .with_context(|| format!("Line {line_number}: invalid {what} '{text}'"))
+        };
+        let length = (number(length, "length")? * 1000.).round();
+        let climb = number(climb, "climb")?;
+        let controls = codes.split('-')
+            .map(|code| format!("<CourseControl><Control>{}</Control></CourseControl>", escape_xml(code.trim())))
+            .collect::<String>();
+        if codes.split('-').any(|code| code.trim().is_empty()) {
+            bail!("Line {line_number}: invalid controls '{codes}'");
+        }
+        let name_xml = escape_xml(name);
+        courses += &format!("<Course><Name>{name_xml}</Name><Length>{length}</Length><Climb>{climb}</Climb>{controls}</Course>");
+        // assigned explicitly, the classes deduced from the course name would lose diacritics
+        for class in name.split([',', ';', '+']).map(str::trim).filter(|class| !class.is_empty()) {
+            assignments += &format!("<ClassCourseAssignment><ClassName>{}</ClassName><CourseName>{name_xml}</CourseName></ClassCourseAssignment>", escape_xml(class));
+        }
+    }
+    Ok(format!(r#"<CourseData xmlns="http://www.orienteering.org/datastandard/3.0" iofVersion="3.0"><RaceCourseData>{courses}{assignments}</RaceCourseData></CourseData>"#))
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +674,29 @@ mod tests {
         let relays = event_db("INSERT INTO config (id, cvalue) VALUES ('event.disciplineId', '5')");
         assert!(import(&relays, &sample(""), 1).is_err());
         assert!(import(&event_db(""), &sample(""), 3).is_err());
+    }
+
+    #[test]
+    fn imports_ocad_txt() {
+        const TXT: &str = "\u{feff}H.S.H 2026 E3\r\nD10, H10\t2,4\t25\t2\tS1-168-100-F1\r\nH-21\t8,3\t180\t3\tS1-114-111-100-F1\r\nŽáci&P\t3\t\t1\tS1-169-F1\r\n\r\n";
+        let conn = event_db(&format!("{CLASSES} INSERT INTO classes (id, name) VALUES (4, 'Žáci&P'); INSERT INTO classdefs (id, classId, stageId) VALUES (7, 4, 1);"));
+        let (result, _) = import(&conn, &ocad_txt_to_iof_xml(TXT).unwrap(), 1).unwrap();
+        assert_eq!(result, ImportCoursesResult { course_count: 3, ..Default::default() });
+        assert_eq!(course_codes(&conn), ["0-11", "1-168", "2-100", "3-901", "0-11", "1-114", "2-111", "3-100", "4-901", "0-11", "1-169", "2-901"]);
+        let courses = conn.prepare("SELECT name, length, climb FROM courses ORDER BY name").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+            .collect::<Result<Vec<(String, i64, i64)>, _>>().unwrap();
+        assert_eq!(courses, [("D10+H10".into(), 2400, 25), ("H+21".into(), 8300, 180), ("Zaci&P".into(), 3000, 0)]);
+    }
+
+    #[test]
+    fn invalid_ocad_txt() {
+        let error = |txt: &str| format!("{:#}", ocad_txt_to_iof_xml(txt).and_then(|xml| CourseData::parse(&xml, 1)).unwrap_err());
+        assert!(error("").contains("no courses"));
+        assert!(error("Title only").contains("no courses"));
+        assert!(error("Title\nD10 2,4 25 1 S1-31-F1").contains("Line 2: 5 columns"));
+        assert!(error("D10\tx\t25\t1\tS1-31-F1").contains("Line 1: invalid length 'x'"));
+        assert!(error("D10\t2,4\t25\t1\tS1--F1").contains("invalid controls"));
+        assert!(error("D10\t2,4\t25\t1\tS1-X1-F1").contains("Course D10: Invalid control code 'X1'"));
     }
 }

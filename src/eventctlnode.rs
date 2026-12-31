@@ -15,7 +15,7 @@ use shvproto::{RpcValue, from_rpcvalue};
 use shvrpc::metamethod::{AccessLevel, MetaMethod, Flags};
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
-use crate::courseimport::{CourseData, ImportCoursesParams, ImportCoursesResult};
+use crate::courseimport::{CourseData, ImportCoursesParams, ImportCoursesResult, ImportCoursesTxtParams, ocad_txt_to_iof_xml};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
@@ -107,7 +107,8 @@ impl EventCtlNode {
                 METH_EVENT_UPDATE_LATE_ENTRY => LoggedIn,
                 // competitors get only their own ones
                 METH_EVENT_QUEUED_LATE_ENTRIES => LoggedIn,
-                METH_EVENT_UPDATE_RUN | METH_EVENT_UPDATE_COMPETITOR | METH_EVENT_TRANSACTION_BATCH | METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3 => Organizer,
+                METH_EVENT_UPDATE_RUN | METH_EVENT_UPDATE_COMPETITOR | METH_EVENT_TRANSACTION_BATCH
+                | METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3 | METH_EVENT_IMPORT_COURSES_OCAD_TXT => Organizer,
                 METH_EVENT_CLOSE | METH_SET_EVENT_DB_MODE => TokenHolder,
                 _ => return None,
             },
@@ -280,6 +281,7 @@ const METH_EVENT_UPDATE_RUN: &str = "updateRun";
 const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
 const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
 const METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3: &str = "importCoursesOcadIofXml3";
+const METH_EVENT_IMPORT_COURSES_OCAD_TXT: &str = "importCoursesOcadTxt";
 const METH_EVENT_CLOSE: &str = "close";
 const METH_EVENT_LIST_METHODS: &str = "listMethods";
 const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
@@ -313,6 +315,11 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
         // Master DB mode only, the classes are created if the event has none
         METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3, Flags::UserIDRequired, AccessLevel::Write, ImportCoursesParams::RPC_TYPE_STR, ImportCoursesResult::RPC_TYPE_STR, &[],
         "Replaces courses of the stage with those from IOF XML 3.0 CourseData exported by OCAD",
+    ),
+    MetaMethod::new_static(
+        // like importCoursesOcadIofXml3
+        METH_EVENT_IMPORT_COURSES_OCAD_TXT, Flags::UserIDRequired, AccessLevel::Write, ImportCoursesTxtParams::RPC_TYPE_STR, ImportCoursesResult::RPC_TYPE_STR, &[],
+        "Replaces courses of the stage with those from the courses TXT exported by OCAD",
     ),
     MetaMethod::new_static(
         // UserIDRequired, the result depends on the caller's role
@@ -845,8 +852,14 @@ pub(crate) async fn request_handler(
                                     .map_err(|err| str_to_rpc_error(&format!("{err:#}")))
                             })
                         },
-                        METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3 => {
-                            let params = match from_rpcvalue::<ImportCoursesParams>(rq.param().unwrap_or_default()) {
+                        METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3 | METH_EVENT_IMPORT_COURSES_OCAD_TXT => {
+                            let param = rq.param().unwrap_or_default();
+                            let params = if method == METH_EVENT_IMPORT_COURSES_OCAD_TXT {
+                                from_rpcvalue::<ImportCoursesTxtParams>(param).map(|params| (params.stage_id, ocad_txt_to_iof_xml(&params.txt)))
+                            } else {
+                                from_rpcvalue::<ImportCoursesParams>(param).map(|params| (params.stage_id, Ok(params.iof_xml)))
+                            };
+                            let (stage_id, iof_xml) = match params {
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
                             };
@@ -856,7 +869,7 @@ pub(crate) async fn request_handler(
                                 if db_mode != EventDbMode::Master {
                                     return Err(str_to_rpc_error(&format!("Courses cannot be imported in {db_mode:?} DB mode")));
                                 }
-                                let ImportCoursesParams { stage_id, iof_xml } = params;
+                                let iof_xml = iof_xml.map_err(|err| str_to_rpc_error(&format!("{err:#}")))?;
                                 LocalEventSqlApi::new(event_id, app_state, client_cmd_tx)
                                     .transaction_with_recchng(move |conn| CourseData::parse(&iof_xml, stage_id)?.write_to_event_db(conn, stage_id)).await
                                     .map(|result| result.to_rpcvalue())
