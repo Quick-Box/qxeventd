@@ -109,7 +109,7 @@ impl EventCtlNode {
                 METH_EVENT_QUEUED_LATE_ENTRIES => LoggedIn,
                 METH_EVENT_UPDATE_RUN | METH_EVENT_UPDATE_COMPETITOR | METH_EVENT_TRANSACTION_BATCH
                 | METH_EVENT_IMPORT_COURSES_OCAD_IOFXML_3 | METH_EVENT_IMPORT_COURSES_OCAD_TXT => Organizer,
-                METH_EVENT_CLOSE | METH_SET_EVENT_DB_MODE => TokenHolder,
+                METH_EVENT_CLOSE | METH_SET_EVENT_DB_MODE | METH_SET_CURRENT_STAGE_ID => TokenHolder,
                 _ => return None,
             },
             Self::EventConfig(..) => match method {
@@ -287,6 +287,7 @@ const METH_EVENT_IMPORT_COURSES_OCAD_TXT: &str = "importCoursesOcadTxt";
 const METH_EVENT_CLOSE: &str = "close";
 const METH_EVENT_LIST_METHODS: &str = "listMethods";
 const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
+const METH_SET_CURRENT_STAGE_ID: &str = "setCurrentStageId";
 const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
@@ -344,6 +345,11 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
     ),
     MetaMethod::new_static(
         METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        // called by QuickEvent in Replica DB mode, its stage changes made while it was not connected did not get to the replica
+        METH_SET_CURRENT_STAGE_ID, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, "i", bool::RPC_TYPE_STR, &[],
+        "Sets the current stage in the event DB in Master or Replica DB mode, returns false if it is set already",
     ),
 ];
 
@@ -898,6 +904,14 @@ pub(crate) async fn request_handler(
                             };
                             m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 State::set_event_db_mode(&app_state, event_id, db_mode, client_cmd_tx).await
+                                    .map_err(anyhow_to_rpc_error)
+                            })
+                        }
+                        METH_SET_CURRENT_STAGE_ID => {
+                            let issuer = sanitize_user_id(&rq).map(str::to_owned);
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
+                                eventconfignode::set_current_stage(&app_state, event_id, rq.param().unwrap_or_default(), issuer, &client_cmd_tx).await
+                                    .map(RpcValue::from)
                                     .map_err(anyhow_to_rpc_error)
                             })
                         }

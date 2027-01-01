@@ -260,6 +260,26 @@ async fn set_config_value(sql_api: &LocalEventSqlApi, key: &str, value: &str, is
     Ok(true)
 }
 
+/// Sets the current stage in the event DB in Master or Replica DB mode, returns `false` if it is set already.
+/// QuickEvent is not asked to change its stage in the latter one, it is the caller telling the replica its stage.
+pub(crate) async fn set_current_stage(app_state: &SharedAppState, event_id: EventId, stage: &RpcValue, issuer: Option<String>, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<bool> {
+    let db_mode = app_state.event_db_mode(event_id).await?;
+    if !matches!(db_mode, EventDbMode::Master | EventDbMode::Replica) {
+        anyhow::bail!("Current stage can be set only in Master or Replica DB mode, current mode: {db_mode:?}");
+    }
+    let (key, value) = ConfigNode::CurrentStage.config_value(stage).map_err(anyhow::Error::msg)?;
+    let sql_api = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+    let (stage_count, _) = EventConfig::load_stages(&sql_api).await?;
+    if !value.parse().is_ok_and(|stage: usize| (1..=stage_count).contains(&stage)) {
+        anyhow::bail!("Stage {value} does not exist, stage count: {stage_count}");
+    }
+    let is_changed = set_config_value(&sql_api, &key, &value, issuer).await?;
+    if is_changed {
+        config_value_changed(app_state, event_id, &key, client_cmd_tx).await?;
+    }
+    Ok(is_changed)
+}
+
 /// Inserts or updates the `config` table value of `key` in QuickEvent, which has the master DB in Replica DB mode.
 /// The replica is updated by the `recchng` QuickEvent emits then, see [`config_value_changed`].
 async fn set_remote_config_value(sql_api: &RemoteEventSqlApi, key: &str, value: &str, quickevent_type: &str, issuer: Option<String>) -> anyhow::Result<()> {

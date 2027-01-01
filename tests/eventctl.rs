@@ -1785,6 +1785,46 @@ fn event_config_set_in_replica_mode_goes_to_quickevent() {
 }
 
 #[test]
+fn set_current_stage_id() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (path, _api_token) = open_event_for_sql(&mut client, "fanda").await;
+        let event_id: i64 = path.split('/').nth(1).unwrap().parse().unwrap();
+        for sql in ["DELETE FROM config WHERE id = 'event.currentStageId'", "INSERT OR REPLACE INTO config (id, cvalue) VALUES ('event.stageCount', '3')"] {
+            client.call(request(&path, "exec", &format!(r#"["{sql}",{{}}]"#), "fanda", AccessLevel::Write)).await.unwrap();
+        }
+        let set = async |client: &mut TestClient, stage: &str, user: &str| client
+            .call(request(&format!("eventctl/{event_id}"), "setCurrentStageId", stage, user, AccessLevel::Write)).await;
+        let stage_path = format!("eventctl/{event_id}/config/currentStage");
+
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
+        assert_error_contains(set(&mut client, "2", "fanda").await, "only in Master or Replica");
+
+        // missing record is inserted, existing one is updated, the same value is not written
+        for (db_mode, stage, op) in [
+            ("Replica", "2", Some("Insert")), ("Replica", "2", None), ("Replica", "3", Some("Update")),
+            ("Master", "3", None), ("Master", "1", Some("Update")), ("Master", "3", Some("Update")),
+        ] {
+            set_db_mode(&mut client, event_id, db_mode, "fanda").await.unwrap();
+            client.signals.clear();
+            assert_eq!(set(&mut client, stage, "fanda").await.unwrap().as_bool(), op.is_some(), "{stage}");
+            let current = client.call(request(&stage_path, "get", "", "eve", AccessLevel::Read)).await.unwrap();
+            assert_eq!(current.to_cpon(), stage);
+            assert_eq!(client.signals.iter().any(|s| s.method() == Some("chng") && s.shv_path() == Some(stage_path.as_str())), op.is_some());
+            let recchngs = take_recchng_signals(&mut client, event_id);
+            assert_eq!(recchngs.iter().map(|r| r.as_map()["op"].as_str()).collect::<Vec<_>>(), op.into_iter().collect::<Vec<_>>());
+        }
+
+        for invalid in ["0", "4", "-1", r#""1""#, "null"] {
+            assert!(set(&mut client, invalid, "fanda").await.is_err(), "{invalid}");
+        }
+        assert_permission_denied(set(&mut client, "1", "eve").await);
+        let current = client.call(request(&stage_path, "get", "", "eve", AccessLevel::Read)).await.unwrap();
+        assert_eq!(current.to_cpon(), "3");
+    });
+}
+
+#[test]
 fn quickevent_config_change_updates_event_record() {
     smol::block_on(async {
         let mut client = TestClient::new_with_recchng_monitoring().await;
