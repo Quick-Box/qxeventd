@@ -166,7 +166,6 @@ impl OrisImport {
             ("event.importId".to_string(), self.oris_id.to_string(), "int"),
             ("event.sportId".to_string(), self.event.sport_id.to_string(), "int"),
             (KEY_DISCIPLINE_ID.to_string(), self.event.discipline_id.to_string(), "int"),
-            ("event.currentStageId".to_string(), "1".to_string(), "int"),
             ("event.director".to_string(), self.event.director.clone(), "QString"),
             ("event.mainReferee".to_string(), self.event.main_referee.clone(), "QString"),
         ];

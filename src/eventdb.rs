@@ -55,12 +55,15 @@ pub async fn migrate_event_db(db_file: &str, event_data: &EventRecord, client_co
     Ok(pool)
 }
 
-/// Values of the event record stored in the event DB `config` table.
-fn event_config_entries(event: &EventRecord) -> [(&'static str, String); 5] {
+/// Values of a new event stored in the event DB `config` table, those of the event record and the current stage.
+/// The current stage is always there, so its changes are updates both here and in QuickEvent, an insert
+/// replicated from QuickEvent would fail if the record was created here meanwhile.
+fn event_config_entries(event: &EventRecord) -> [(&'static str, String); 6] {
     [
         ("event.name", event.name.clone()),
         ("event.place", event.place.clone()),
         ("event.stageCount", event.stage_count.to_string()),
+        ("event.currentStageId", "1".to_string()),
         ("event.date", event.date.clone()),
         ("event.time", event.time.clone()),
     ]

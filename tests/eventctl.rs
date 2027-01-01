@@ -1898,6 +1898,13 @@ fn event_config_set_emits_recchng() {
         assert_eq!(recchng["record"].as_map()["id"].as_str(), "event.country");
         let res = client.call(request(&config_path("country"), "get", "", "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(res.as_str(), "CZ");
+
+        // the current stage is in the config of every created event, so it is never inserted
+        client.call(request(&config_path("currentStage"), "set", "2", "fanda", AccessLevel::Write)).await.unwrap();
+        let recchngs = take_recchng_signals(&mut client, event_id);
+        assert_eq!(recchngs.len(), 1, "{recchngs:?}");
+        assert_eq!(recchngs[0].as_map()["id"].as_str(), "event.currentStageId");
+        assert_eq!(recchngs[0].as_map()["op"].as_str(), "Update");
     });
 }
 
